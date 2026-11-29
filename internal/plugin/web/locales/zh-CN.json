@@ -352,5 +352,10 @@
   "export.desc.png": "汇总指标卡与 Tokens 趋势长图",
   "export.desc.backup": "完整数据库备份（含价格与设置）",
   "export.desc.restore": "恢复备份，将替换当前全部数据",
-  "export.badge.replace": "覆盖"
+  "export.badge.replace": "覆盖",
+  "gate.authAria": "CPA 管理认证",
+  "pricing.apiKeyPlaceholder": "API Key",
+  "error.missingPluginID": "无法从资源 URL 中识别插件 ID。",
+  "pricing.tierFieldAria": "{field}（阶梯计价）",
+  "locale.listSeparator": "、"
 }

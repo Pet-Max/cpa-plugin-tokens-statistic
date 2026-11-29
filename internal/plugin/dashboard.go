@@ -19,7 +19,7 @@ var dashboardHTML string
 
 func init() {
 	localeData := make(map[string]map[string]string)
-	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		data, err := localeFS.ReadFile("web/locales/" + code + ".json")
 		if err != nil {
 			panic("locale missing: " + code)

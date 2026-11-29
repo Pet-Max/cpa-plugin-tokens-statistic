@@ -24,7 +24,7 @@ if (!htmlPath || !chromePath) {
 // stub logo in the same way, or the page script dies on a syntax error.
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const localeData = {};
-for (const code of ['en', 'zh-CN', 'zh-TW', 'ru']) {
+for (const code of ['en', 'zh-CN', 'zh-TW', 'ru', 'vi', 'ko', 'tr']) {
   localeData[code] = JSON.parse(await readFile(join(repoRoot, 'internal', 'plugin', 'web', 'locales', code + '.json'), 'utf-8'));
 }
 const dashboardHTML = (await readFile(htmlPath, 'utf-8'))

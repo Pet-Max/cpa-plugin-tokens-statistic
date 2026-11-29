@@ -98,7 +98,7 @@ func TestAPIKeyLocaleCatalog(t *testing.T) {
 		"apiKey.defaultSecretWarning",
 		"apiKey.labelTooLong", "apiKey.saveFailed", "apiKey.filterMenu", "apiKey.filterSelected", "apiKey.filterHint",
 	}
-	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		data, err := localeFS.ReadFile("web/locales/" + code + ".json")
 		if err != nil {
 			t.Fatal(err)

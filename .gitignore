@@ -53,6 +53,7 @@ yarn-error.log*
 design-preview/
 playwright-report/
 test-results/
+test-shots/
 *.mp4
 
 # Patch leftovers

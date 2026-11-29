@@ -21,7 +21,7 @@ if (!htmlPath || !chromePath) {
 // Bake the placeholders exactly like the Go plugin does at startup.
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const localeData = {};
-for (const code of ['en', 'zh-CN', 'zh-TW', 'ru']) {
+for (const code of ['en', 'zh-CN', 'zh-TW', 'ru', 'vi', 'ko', 'tr']) {
   localeData[code] = JSON.parse(await readFile(join(repoRoot, 'internal', 'plugin', 'web', 'locales', code + '.json'), 'utf-8'));
 }
 const raw = await readFile(htmlPath, 'utf-8');

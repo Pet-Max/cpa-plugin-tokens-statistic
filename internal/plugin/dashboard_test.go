@@ -5,6 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -29,13 +32,16 @@ func TestDashboardUsesBoundedSafeRendering(t *testing.T) {
 		"attributeFilter:['data-theme','style','class','lang']",
 		"initializeThemeSync()",
 		"window.matchMedia",
-		"supportedLocales=['en','zh-CN','zh-TW','ru']",
+		"supportedLocales=['en','zh-CN','zh-TW','ru','vi','ko','tr']",
 		"function detectLocale()",
 		"function normalizeLocale(value)",
 		"navigator.languages",
 		"window.addEventListener('languagechange'",
 		"document.documentElement.lang=locale",
-		"formatterLocale=locale==='zh-CN'?'zh-CN':locale==='zh-TW'?'zh-TW':locale==='ru'?'ru-RU':'en-US'",
+		"var formatterLocaleMap={'zh-CN':'zh-CN','zh-TW':'zh-TW',ru:'ru-RU',vi:'vi-VN',ko:'ko-KR',tr:'tr-TR',en:'en-US'}",
+		"function resolveFormatterLocale(code){return formatterLocaleMap[code]||'en-US';}",
+		"var locale=detectLocale(),formatterLocale=resolveFormatterLocale(locale);",
+		"function applyLocaleChange(nextLocale)",
 		"function translateStatic()",
 		"function localeNumber(value,options)",
 		"function localeDate(value,options)",
@@ -1134,7 +1140,7 @@ func TestDashboardAuthPageAssets(t *testing.T) {
 			t.Fatalf("auth view missing required asset or i18n hook %q", required)
 		}
 	}
-	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		data, err := os.ReadFile(filepath.Join("web", "locales", code+".json"))
 		if err != nil {
 			t.Fatalf("read locale %s: %v", code, err)
@@ -1622,7 +1628,7 @@ func TestDashboardPricingLastSavedContract(t *testing.T) {
 
 func TestDashboardLocalesCatalog(t *testing.T) {
 	// All four locale codes must be embedded in the HTML.
-	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		if !strings.Contains(dashboardHTML, `"`+code+`"`) {
 			t.Fatalf("dashboardHTML missing locale code %q", code)
 		}
@@ -1765,7 +1771,7 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		"result.failed",
 		"result.failedHttp",
 	}
-	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		data, err := localeFS.ReadFile("web/locales/" + code + ".json")
 		if err != nil {
 			t.Fatalf("locale %s: %v", code, err)
@@ -1778,6 +1784,143 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 			if _, ok := m[key]; !ok {
 				t.Fatalf("locale %s missing required key %q", code, key)
 			}
+		}
+	}
+
+	// Seven-locale parity: every catalog must carry exactly the zh-CN key set,
+	// in the same order, with non-blank values and identical {var} placeholder
+	// sets; CSV headers stay 26 columns with the five USD columns; zh-TW keeps
+	// the Taiwan-traditional vocabulary baseline (the banned simplified-
+	// conversion terms are enumerated in twBanned below); and the dashboard
+	// HTML wires the i18n hooks for the auth gate, key dialogs and the CLI
+	// models key input.
+	catalogs := map[string]map[string]string{}
+	orders := map[string][]string{}
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
+		data, err := localeFS.ReadFile("web/locales/" + code + ".json")
+		if err != nil {
+			t.Fatalf("locale %s: %v", code, err)
+		}
+		// Preserve the shipped order so the embedded blob renders keys in the
+		// documented sequence across all seven languages.
+		decoder := json.NewDecoder(strings.NewReader(string(data)))
+		if _, err := decoder.Token(); err != nil {
+			t.Fatalf("locale %s opening token: %v", code, err)
+		}
+		var order []string
+		catalog := map[string]string{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				t.Fatalf("locale %s key token: %v", code, err)
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				t.Fatalf("locale %s non-string key token %v", code, keyToken)
+			}
+			var value string
+			if err := decoder.Decode(&value); err != nil {
+				t.Fatalf("locale %s value for %q: %v", code, key, err)
+			}
+			order = append(order, key)
+			catalog[key] = value
+		}
+		if _, err := decoder.Token(); err != nil {
+			t.Fatalf("locale %s trailing JSON: %v", code, err)
+		}
+		catalogs[code] = catalog
+		orders[code] = order
+	}
+	baseOrder := orders["zh-CN"]
+	basePlaceholders := func(value string) []string {
+		var fields []string
+		rest := value
+		for {
+			start := strings.Index(rest, "{")
+			if start < 0 {
+				break
+			}
+			end := strings.Index(rest[start:], "}")
+			if end < 0 {
+				break
+			}
+			fields = append(fields, rest[start+1:start+end])
+			rest = rest[start+end+1:]
+		}
+		sort.Strings(fields)
+		return fields
+	}
+	nonEnglishChar := map[string]*regexp.Regexp{
+		"ru": regexp.MustCompile(`[А-Яа-яЁё]`),
+		"vi": regexp.MustCompile(`[ăâđêôơưáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]`),
+		"ko": regexp.MustCompile(`[가-힣]`),
+		"tr": regexp.MustCompile(`[çğıöşüÇĞİÖŞÜ]`),
+	}
+	twBanned := []string{"導出", "導入", "加載", "數據", "接口", "創建", "密鑰", "外掛", "撤銷", "保存", "刷新", "響應", "配置", "提供商", "鑑權"}
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
+		catalog := catalogs[code]
+		if len(orders[code]) != len(baseOrder) {
+			t.Fatalf("locale %s has %d keys, zh-CN has %d", code, len(orders[code]), len(baseOrder))
+		}
+		for index, key := range baseOrder {
+			if orders[code][index] != key {
+				t.Fatalf("locale %s key order diverges from zh-CN at position %d (%q vs %q)", code, index, orders[code][index], key)
+			}
+			if strings.TrimSpace(catalog[key]) == "" {
+				t.Fatalf("locale %s key %q is blank", code, key)
+			}
+			if !reflect.DeepEqual(basePlaceholders(catalog[key]), basePlaceholders(catalogs["zh-CN"][key])) {
+				t.Fatalf("locale %s key %q placeholders differ from zh-CN", code, key)
+			}
+		}
+		for _, headerKey := range []string{"export.csvHeaders", "export.modelCsvHeaders"} {
+			columns := strings.Split(catalog[headerKey], ",")
+			if len(columns) != 26 {
+				t.Fatalf("locale %s %s has %d columns, want 26", code, headerKey, len(columns))
+			}
+			for _, usd := range []string{"Input USD", "Output USD", "Cache Read USD", "Cache Creation USD", "Total USD"} {
+				found := false
+				for _, column := range columns {
+					if column == usd {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("locale %s %s misses the %q column", code, headerKey, usd)
+				}
+			}
+		}
+		if pattern, ok := nonEnglishChar[code]; ok {
+			for _, headerKey := range []string{"export.csvHeaders", "export.modelCsvHeaders"} {
+				if !pattern.MatchString(catalog[headerKey]) {
+					t.Fatalf("locale %s %s regressed to plain English", code, headerKey)
+				}
+			}
+		}
+		if code == "zh-TW" {
+			for key, value := range catalog {
+				for _, banned := range twBanned {
+					if strings.Contains(value, banned) {
+						t.Fatalf("zh-TW key %q contains banned term %q", key, banned)
+					}
+				}
+			}
+		}
+	}
+	for _, required := range []string{
+		`<section class="auth-card" data-i18n-aria="gate.authAria"`,
+		`id="authKeyInput" type="password" autocomplete="off" data-i18n-placeholder="gate.placeholder" data-i18n-aria="gate.placeholder"`,
+		`id="authKeyToggle" type="button" class="eye-button" data-i18n-aria="gate.showKey"`,
+		`id="resetKeyInput" class="key-input" type="password" autocomplete="off" data-i18n-placeholder="gate.placeholder" data-i18n-aria="gate.placeholder"`,
+		`id="backupKeyInput" class="key-input" type="password" autocomplete="off" data-i18n-placeholder="gate.placeholder" data-i18n-aria="gate.placeholder"`,
+		`id="cliModelsKeyInput" class="key-input" type="password" autocomplete="off" data-i18n-placeholder="pricing.apiKeyPlaceholder" data-i18n-aria="pricing.apiKeyPlaceholder"`,
+		`function renderStatusLine(){`,
+		`.join(t('locale.listSeparator'))`,
+		`if(!pluginID){text('error',t('error.missingPluginID'));return;}`,
+	} {
+		if !strings.Contains(dashboardHTML, required) {
+			t.Fatalf("dashboardHTML missing seven-locale i18n hook %q", required)
 		}
 	}
 
@@ -1806,7 +1949,7 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 }
 
 func TestDashboardLocalizesUntitledModelInAllLocales(t *testing.T) {
-	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru"} {
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		data, err := localeFS.ReadFile("web/locales/" + code + ".json")
 		if err != nil {
 			t.Fatalf("read locale %s: %v", code, err)
