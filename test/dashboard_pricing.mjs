@@ -823,8 +823,8 @@ try {
     throw new Error(`mobile pricing toolbar actions wrapped or overflowed: ${JSON.stringify(mobilePricing)}`);
   }
 
-  // Mobile pricing tags must collapse into a single horizontally scrollable row in exact order, hiding #missingPriceStatus when no prices are missing and #lastSyncSummaryStatus when last_sync is null.
-  const mobileTags = await page.evaluate(() => {
+  // Mobile pricing tags must collapse into a single nowrap scrollable row in exact order, hiding #missingPriceStatus when no prices are missing and #lastSyncSummaryStatus when last_sync is null.
+  const readMobileTags = () => page.evaluate(() => {
     const strip = document.querySelector('#pricingDialog .pricing-tags');
     const stripStyle = getComputedStyle(strip);
     const ids = ['priceRevision', 'priceCoverageStatus', 'lastSyncStatus', 'lastSaveStatus'];
@@ -833,6 +833,7 @@ try {
     const syncSummaryEl = document.getElementById('lastSyncSummaryStatus');
     return {
       overflowX: stripStyle.overflowX,
+      flexWrap: stripStyle.flexWrap,
       scrollWidth: strip.scrollWidth,
       clientWidth: strip.clientWidth,
       rects,
@@ -840,6 +841,7 @@ try {
       syncSummaryHidden: syncSummaryEl.hidden && getComputedStyle(syncSummaryEl).display === 'none',
     };
   });
+  const mobileTags = await readMobileTags();
   if (!mobileTags.missingHidden || !mobileTags.syncSummaryHidden) {
     throw new Error(`#missingPriceStatus and #lastSyncSummaryStatus must be hidden when absent: ${JSON.stringify(mobileTags)}`);
   }
@@ -852,8 +854,36 @@ try {
       throw new Error(`mobile pricing tags order mismatch: ${JSON.stringify(mobileTags.rects)}`);
     }
   }
-  if (mobileTags.overflowX !== 'auto' || mobileTags.scrollWidth <= mobileTags.clientWidth) {
-    throw new Error(`mobile pricing tags row must allow horizontal scrolling: ${JSON.stringify(mobileTags)}`);
+  if (mobileTags.overflowX !== 'auto' || mobileTags.flexWrap !== 'nowrap') {
+    throw new Error(`mobile pricing tags row must stay nowrap with overflow-x auto: ${JSON.stringify(mobileTags)}`);
+  }
+  // At 300px, the 4 chips overflow even narrower Linux fonts, letting us assert horizontal scroll regardless of host font metrics.
+  let narrowScrollTags;
+  try {
+    await page.setViewportSize({ width: 300, height: 844 });
+    narrowScrollTags = await page.evaluate(() => {
+      const strip = document.querySelector('#pricingDialog .pricing-tags');
+      strip.scrollLeft = 40;
+      const ids = ['priceRevision', 'priceCoverageStatus', 'lastSyncStatus', 'lastSaveStatus'];
+      const rects = ids.map((id) => ({ id, top: document.getElementById(id).getBoundingClientRect().top }));
+      return {
+        scrollWidth: strip.scrollWidth,
+        clientWidth: strip.clientWidth,
+        scrollLeft: strip.scrollLeft,
+        rects,
+      };
+    });
+  } finally {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(80);
+  }
+  const narrowBaseTop = narrowScrollTags.rects[0].top;
+  if (
+    narrowScrollTags.scrollWidth <= narrowScrollTags.clientWidth ||
+    narrowScrollTags.scrollLeft <= 0 ||
+    narrowScrollTags.rects.some((r) => Math.abs(r.top - narrowBaseTop) > 2)
+  ) {
+    throw new Error(`mobile pricing tags row must scroll horizontally without wrapping when constrained: ${JSON.stringify(narrowScrollTags)}`);
   }
 
   // Verify mobile .price-card-btn.danger (enabled custom card & disabled reference card) and modal button.control.danger hover contrast across light, white, and dark themes.
