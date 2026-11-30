@@ -14,11 +14,14 @@ dist/
 *.db.lock
 *.db.tmp
 *.db.bak
+*.db-wal
+*.db-shm
 *.bolt
 /data/
 
 # Go tooling
 coverage.out
+coverage.html
 *.test
 *.prof
 *.pprof
@@ -40,6 +43,7 @@ yarn-error.log*
 *~
 
 # AI / local tooling
+.agents/
 .ai/
 .claude/
 .codex/
@@ -64,6 +68,10 @@ test-shots/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+/config.yaml
+config.local.yaml
 
 # Logs
 *.log

@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/store"
 )
 
 func TestDashboardUsesBoundedSafeRendering(t *testing.T) {
@@ -131,7 +133,6 @@ func TestDashboardAnimatesEveryDropdownMenu(t *testing.T) {
 		`function closeDropdownSurface(menu,button,restoreFocus,afterClose)`,
 		`event.propertyName==='opacity'`,
 		`dropdownCloseTimers.set(menu,setTimeout`,
-		`menu.classList.add('is-opening')`,
 		`menu.classList.add('is-closing')`,
 		`@media(prefers-reduced-motion:reduce)`,
 	} {
@@ -219,7 +220,7 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`function showAnalysisTooltip(event,point)`,
 		`function smoothPath(points)`,
 		`model_series`,
-		`function selectModel(name,options)`,
+		`function selectModel(name)`,
 		`function modelCell(row,group)`,
 		`addEventListener('wheel'`,
 		`moneyFormatters[key]`,
@@ -799,11 +800,11 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`pricingDialog.classList.add('is-closing')`,
 		`pricingDialog.addEventListener('transitionend'`,
 		`pricingDialog.addEventListener('cancel',function(event){event.preventDefault();if(!pricingBusy)closePricingDialog(true);})`,
-		`dialog#pricingDialog.is-open{opacity:1`,
-		`dialog#pricingDialog.is-closing{transition-duration:120ms}`,
+		`dialog#pricingDialog.is-open{pointer-events:auto}`,
+		`#pricingDialog.is-closing .dialog-body{opacity:0;transform:translateY(10px) scale(.985);`,
 		`dialog#pricingDialog::backdrop{background:rgb(0 0 0/0)`,
 		`if(priceEditDialog.open)priceEditDialog.close();`,
-		`pricingDialog.addEventListener('close',function(){clearCLIModelState();if(priceEditDialog.open)priceEditDialog.close();})`,
+		`pricingDialog.addEventListener('close',function(){clearCLIModelState();if(priceEditDialog.open)priceEditDialog.close();unbindPricingDialogTopOffset();`,
 		`tier-edit-fields`,
 		`id="priceEditAddTier"`,
 		`remove-context-tier`,
@@ -894,7 +895,6 @@ func TestDashboardUsesSingleMonthLocalDateRangePicker(t *testing.T) {
 		`function finishDateRangeClose(token)`,
 		`token!==dateRangeAnimationToken`,
 		`dateRangePopover.classList.add('is-closing')`,
-		`dateRangePopover.classList.add('is-opening')`,
 		`dateRangePopover.classList.add('is-open')`,
 		`var wasHidden=dateRangePopover.hidden`,
 		`clearTimeout(dateRangeCloseTimer)`,
@@ -1434,32 +1434,23 @@ func TestDashboardAnalysisSeriesTogglesAreAccessible(t *testing.T) {
 func TestDashboardAnalysisZoomHelpDoesNotOverlapAxis(t *testing.T) {
 	html := dashboardHTML
 	for _, required := range []string{
-		`.chart-wrap{position:relative;display:grid;grid-template-rows:minmax(0,1fr) auto auto`,
-		`.chart-footer{display:flex;justify-content:flex-end;align-items:center;min-height:22px`,
-		`class="chart-footer" aria-hidden="true"`,
-		`.zoom-tip{color:var(--text-quaternary);font-size:10px;line-height:1.3;pointer-events:none`,
-		`.chart-wrap{min-height:300px}.chart-wrap svg{min-height:270px;height:100%}`,
-		`.chart-footer{display:none}`,
+		`.chart-wrap{position:relative;display:grid;grid-template-rows:minmax(0,1fr) auto;`,
 		`document.getElementById('analysisWrap').addEventListener('wheel'`,
-		`data-i18n="trend.zoomTip"`,
+		`id="analysisZoomTip" data-info-tip-key="trend.zoomTip" data-info-tip-label-key="trend.zoom.aria"`,
 	} {
 		if !strings.Contains(html, required) {
-			t.Fatalf("dashboard missing zoom-help geometry contract %q", required)
+			t.Fatalf("dashboard missing zoom-help contract %q", required)
 		}
-	}
-	if !strings.Contains(html, `<div class="chart-footer" aria-hidden="true"><div class="zoom-tip" data-i18n="trend.zoomTip">`) {
-		t.Fatal("zoom tip must be placed in chart-footer below the svg")
 	}
 	for _, forbidden := range []string{
 		`.zoom-tip{position:absolute;right:6px;bottom:2px`,
 		`.chart-wrap,.chart-wrap svg{min-height:300px;height:300px}`,
+		`<div class="chart-footer"`,
+		`</svg><div class="zoom-tip"`,
 	} {
 		if strings.Contains(html, forbidden) {
-			t.Fatalf("dashboard retained overlapping zoom-help layout %q", forbidden)
+			t.Fatalf("dashboard retained overlapping or obsolete zoom-help layout %q", forbidden)
 		}
-	}
-	if strings.Contains(html, `</svg><div class="zoom-tip"`) {
-		t.Fatal("zoom tip still overlays the svg plot area")
 	}
 }
 
@@ -1564,21 +1555,28 @@ func TestDashboardSummaryCardsShareUniformVerticalRhythm(t *testing.T) {
 func TestPricingDialogSyncHelpAndScrollContract(t *testing.T) {
 	// The pricing dialog keeps wheel scrolling contained, splits list/sync panels
 	// into tabs with mobile card layout, surfaces edit validation inside the edit
-	// modal, provides an in-theme confirmation dialog, and documents sync settings.
+	// modal, provides an in-theme confirmation dialog, and moves sync help into
+	// sibling info-tip triggers outside field labels.
 	required := []string{
 		`box-shadow:0 24px 70px rgb(0 0 0/.32);overscroll-behavior:contain}`,
-		`html:has(dialog:modal){overflow:hidden}`,
+		`html:has(dialog:modal){overflow:hidden;padding-right:var(--modal-scrollbar-gap,0px)}`,
+		`dialog input:not([type=checkbox]),dialog textarea,.auth-field input{font-size:16px}`,
+		`initializeModalScrollbarCompensation()`,
+		`window.matchMedia('(pointer: coarse)').matches`,
 		`id="pricingTabList"`,
 		`id="pricingTabSync"`,
 		`id="priceCardList"`,
 		`id="priceEditError"`,
 		`id="priceConfirmDialog"`,
-		`<div class="model-source-main"><button id="loadCLIModels" class="control" type="button" data-i18n="button.loadModels">Load current models</button><div class="model-source-status" data-i18n="pricing.modelSourceHint">`,
+		`id="pricingLockInfoTip" data-info-tip-key="pricing.lockSummaryTip"`,
+		`<div class="model-source-main"><button id="loadCLIModels" class="control" type="button" data-i18n="button.loadModels">Load current models</button><button type="button" class="info-tip" id="modelSourceInfoTip" data-info-tip-key="pricing.modelSourceHint"`,
 		`.model-source-main{display:flex;align-items:center;gap:10px;flex-wrap:wrap}`,
-		`id="providerPriority" autocomplete="off"></textarea><small data-i18n="pricing.providerPriorityHelp">`,
-		`id="ignoredSuffixes" autocomplete="off"></textarea><small data-i18n="pricing.ignoredSuffixesHelp">`,
-		`id="syncMappings" autocomplete="off"></textarea><small data-i18n="pricing.mappingsHelp">`,
-		`.sync-field small{color:var(--text-tertiary);font-size:10px;font-weight:500;line-height:1.5}`,
+		`id="providerPriorityInfoTip" data-info-tip-key="pricing.providerPriorityHelp" data-info-tip-label-key="pricing.providerPriority" data-info-tip-desc-id="providerPriorityDesc"`,
+		`<textarea id="providerPriority" autocomplete="off" aria-describedby="providerPriorityDesc"></textarea><span id="providerPriorityDesc" class="sr-only" data-i18n="pricing.providerPriorityHelp">`,
+		`id="ignoredSuffixesInfoTip" data-info-tip-key="pricing.ignoredSuffixesHelp" data-info-tip-label-key="pricing.ignoredSuffixes" data-info-tip-desc-id="ignoredSuffixesDesc"`,
+		`<textarea id="ignoredSuffixes" autocomplete="off" aria-describedby="ignoredSuffixesDesc"></textarea><span id="ignoredSuffixesDesc" class="sr-only" data-i18n="pricing.ignoredSuffixesHelp">`,
+		`id="syncMappingsInfoTip" data-info-tip-key="pricing.mappingsHelp" data-info-tip-label-key="pricing.mappings" data-info-tip-desc-id="syncMappingsDesc"`,
+		`<textarea id="syncMappings" autocomplete="off" aria-describedby="syncMappingsDesc"></textarea><span id="syncMappingsDesc" class="sr-only" data-i18n="pricing.mappingsHelp">`,
 	}
 	html := dashboardHTML
 	for _, item := range required {
@@ -1586,28 +1584,159 @@ func TestPricingDialogSyncHelpAndScrollContract(t *testing.T) {
 			t.Fatalf("pricing dialog missing sync help/scroll contract %q", item)
 		}
 	}
-	if strings.Contains(html, "margin-right:176px") {
-		t.Fatal("pricing toolbar still contains dead 176px right margin")
+	for _, forbidden := range []string{
+		"margin-right:176px",
+		".sync-field small",
+		".model-source-status",
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("pricing dialog still contains obsolete pattern %q", forbidden)
+		}
+	}
+}
+
+func TestDashboardInfoTipArchitectureContract(t *testing.T) {
+	html := dashboardHTML
+	for _, required := range []string{
+		`.info-tip{`,
+		`.info-tip::before{`,
+		`@media(hover:hover) and (pointer:fine){.info-tip:hover{`,
+		`.info-tip-bubble{position:fixed;`,
+		`function initializeInfoTips()`,
+		`function syncInfoTipsLocale()`,
+		`button.closest('dialog[open]')||document.body`,
+		`document.addEventListener('cancel',`,
+		`event.pointerType==='touch'`,
+		`id="healthInfoTip" data-info-tip-key="health.subtitle" data-info-tip-label-key="health.title"`,
+		`id="analysisInfoTip" data-info-tip-key="analysis.subtitle" data-info-tip-label-key="analysis.title"`,
+		`id="analysisZoomTip"`,
+		`id="requestTableInfoTip"`,
+		`id="dimensionTableInfoTip" data-info-tip-key="table.dimensions.subtitle" data-info-tip-label-key="table.dimensions.title"`,
+		`id="rangeEndInfoTip"`,
+		`id="pricingLockInfoTip"`,
+		`id="modelSourceInfoTip"`,
+		`id="providerPriorityInfoTip"`,
+		`id="ignoredSuffixesInfoTip"`,
+		`id="syncMappingsInfoTip"`,
+		`button,select,input,textarea{font:inherit}`,
+		`button.control.danger{border-color:var(--warning-color);background:var(--warning-color);color:#fff}`,
+		`button.control.danger:hover:not(:disabled){border-color:color-mix(in srgb,var(--warning-color) 86%,#000);background:color-mix(in srgb,var(--warning-color) 86%,#000);color:#fff}`,
+		`.price-card-btn.danger{color:var(--error-color);border-color:var(--error-border);background:var(--error-soft)}`,
+		`.price-card-btn:disabled,.price-card-btn.danger:disabled{color:var(--text-tertiary);border-color:var(--border-color);background:var(--bg-primary);`,
+		`.price-table-scroll{max-height:min(54vh,520px);overflow:auto;border:1px solid var(--border-color);border-radius:10px;`,
+		`.price-edit-switch input{width:14px;height:14px;flex:0 0 auto;margin:0;accent-color:var(--primary-color);cursor:pointer}`,
+		`.pricing-tags-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}`,
+		`#pricingDialog .pricing-tags-row{display:contents}`,
+		`.tag[hidden]{display:none!important}`,
+		`requestTime(new Date(data.last_used))`,
+		`clockTime(new Date(data.generated_at))`,
+		`var priceSeq=++priceLoadSequence,`,
+		`function priceTableSignature()`,
+		`threshold.value=tier&&tier.threshold?String(tier.threshold):''`,
+		`if(Number.isNaN(d.getTime()))return t('locale.unavailable')`,
+	} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("dashboard missing info-tip contract %q", required)
+		}
+	}
+	for _, forbidden := range []string{
+		`id="costInfoTip"`,
+		`id="requestTableSubtitle"`,
+		`id="healthScope"`,
+		`id="tableSubtitle"`,
+		`id="requestPageStatus"`,
+		`id="dimensionPageStatus"`,
+		`border-radius:var(--radius-md)`,
+		`cursor:help`,
+		`button.danger{`,
+		`button.danger:hover`,
+		`status.costUnavailable`,
+		`status.priceBook`,
+		`pricing.missingNone`,
+		`pricing.syncSummary`,
+		`renderHealthScope`,
+		`data-info-tip-parts`,
+	} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("dashboard should not contain removed pattern %q", forbidden)
+		}
+	}
+	// Keep frontend fallback sync defaults aligned with store.DefaultPriceSyncSettings().
+	defaults := store.DefaultPriceSyncSettings()
+	defaultMatch := regexp.MustCompile(`var DEFAULT_PRICE_SYNC_SETTINGS=(\{[^;]+\});`).FindStringSubmatch(html)
+	if len(defaultMatch) != 2 {
+		t.Fatal("dashboard missing DEFAULT_PRICE_SYNC_SETTINGS definition")
+	}
+	jsObj := strings.ReplaceAll(defaultMatch[1], `'`, `"`)
+	jsObj = regexp.MustCompile(`([{\[,])([a-z_]+):`).ReplaceAllString(jsObj, `$1"$2":`)
+	var frontDefaults struct {
+		ProviderPriority []string `json:"provider_priority"`
+		IgnoredSuffixes  []string `json:"ignored_suffixes"`
+	}
+	if err := json.Unmarshal([]byte(jsObj), &frontDefaults); err != nil {
+		t.Fatalf("parse DEFAULT_PRICE_SYNC_SETTINGS: %v (%s)", err, jsObj)
+	}
+	if !reflect.DeepEqual(frontDefaults.ProviderPriority, defaults.ProviderPriority) || !reflect.DeepEqual(frontDefaults.IgnoredSuffixes, defaults.IgnoredSuffixes) {
+		t.Fatalf("frontend sync defaults %+v diverge from backend %+v", frontDefaults, defaults)
+	}
+	// Keep info-tip copy concise and clean without semicolons or parentheses across all locales.
+	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
+		data, err := localeFS.ReadFile("web/locales/" + code + ".json")
+		if err != nil {
+			t.Fatalf("locale %s: %v", code, err)
+		}
+		var catalog map[string]string
+		if err := json.Unmarshal(data, &catalog); err != nil {
+			t.Fatalf("locale %s decode: %v", code, err)
+		}
+		for _, key := range []string{
+			"health.subtitle",
+			"analysis.subtitle",
+			"trend.zoomTip",
+			"table.requests.subtitle",
+			"table.dimensions.subtitle",
+			"range.endExclusive",
+			"pricing.lockSummaryTip",
+			"pricing.modelSourceHint",
+			"pricing.providerPriorityHelp",
+			"pricing.ignoredSuffixesHelp",
+			"pricing.mappingsHelp",
+		} {
+			if strings.ContainsAny(catalog[key], `;；()（）`) {
+				t.Fatalf("locale %s key %q should avoid semicolons and parentheses: %q", code, key, catalog[key])
+			}
+		}
+	}
+	// Keep info-tip triggers outside <label> so touch taps do not focus inputs and screen readers do not pollute control names.
+	for _, labelHTML := range regexp.MustCompile(`<label\b[^>]*>[\s\S]*?</label>`).FindAllString(html, -1) {
+		if strings.Contains(labelHTML, `class="info-tip"`) {
+			t.Fatalf("info-tip trigger must never be placed inside a <label> element: %s", labelHTML)
+		}
 	}
 }
 
 func TestDashboardPricingLastSavedContract(t *testing.T) {
-	// Save confirmation toast is fixed 64px below the viewport top; the tags row
-	// ends with the server-backed last-saved chip and refreshes immediately on save.
+	// Save confirmation toast is fixed 64px below the viewport top; pricing tags are
+	// grouped into two desktop rows (flattened on mobile) with server-backed last-sync
+	// and last-saved chips that refresh immediately on save.
 	required := []string{
-		`<span id="lastSyncStatus" class="tag plain" data-i18n="pricing.lastSync">Not synchronized with models.dev</span><span id="lastSaveStatus" class="tag plain" data-i18n="pricing.lastSavedNone">Never saved</span></div>`,
+		`<div class="pricing-tags"><div class="pricing-tags-row"><span id="priceRevision" class="tag plain">Price book version: #—</span><span id="priceCoverageStatus" class="tag plain" data-i18n="pricing.coverageWaiting">Price coverage: waiting for cost data</span><span id="lastSyncSummaryStatus" class="tag plain" hidden></span></div><div class="pricing-tags-row"><span id="lastSyncStatus" class="tag plain" data-i18n="pricing.lastSync">Not synchronized with models.dev</span><span id="lastSaveStatus" class="tag plain" data-i18n="pricing.lastSavedNone">Never saved</span><span id="missingPriceStatus" class="tag plain" hidden></span></div></div>`,
 		"lastSync=null,lastSaved=null",
 		"lastSaved=book.saved_at?new Date(book.saved_at):null;",
 		".pricing-toast{position:fixed;top:64px;left:50%;transform:translate(-50%,-8px);",
 		"fillSyncSettings();renderPricingStatus();",
-		"text('lastSaveStatus',lastSaved?t('pricing.lastSaved',{time:localeDate(lastSaved,{year:'numeric',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})}):t('pricing.lastSavedNone'));",
-		"t('pricing.lastSavedNone'));}",
+		"lastSync.completed_at?requestTime(new Date(lastSync.completed_at)):t('locale.unavailable')",
+		"text('lastSyncStatus',t('pricing.lastSyncTime',{time:completed}));",
+		"text('lastSyncSummaryStatus',t('pricing.syncStats',{",
+		"text('lastSaveStatus',lastSaved?t('pricing.lastSaved',{time:requestTime(lastSaved)}):t('pricing.lastSavedNone'));",
+		"(missing.length>8?' +'+(missing.length-8):'')",
 		// The dialog entrance animation must stay on .dialog-body: a transform
 		// (or will-change) on the dialog itself would turn it into the fixed
 		// toast's containing block and silently re-anchor top:64px to the dialog.
-		"#pricingDialog{width:min(1120px,calc(100vw - 28px));opacity:0;pointer-events:none;transition:opacity 160ms cubic-bezier(.2,.8,.2,1)}",
-		"#pricingDialog .dialog-body{transform:translateY(8px) scale(.98);transition:transform 160ms cubic-bezier(.2,.8,.2,1);will-change:transform}",
-		"#pricingDialog.is-open .dialog-body{transform:translateY(0) scale(1)}",
+		"dialog#pricingDialog{width:min(1120px,calc(100vw - 28px));border:0;border-radius:0;background:transparent;box-shadow:none;overflow:visible;pointer-events:none}",
+		"#pricingDialog .dialog-body{border:1px solid var(--border-color);border-radius:13px;background:var(--bg-primary);box-shadow:0 24px 70px rgb(0 0 0/.32);opacity:0;transform:translateY(14px) scale(.975);transition:opacity 240ms cubic-bezier(.16,1,.3,1),transform 240ms cubic-bezier(.16,1,.3,1);will-change:opacity,transform}",
+		"#pricingDialog.is-open .dialog-body{opacity:1;transform:translateY(0) scale(1)}",
+		"void pricingDialog.offsetWidth;",
 	}
 	for _, item := range required {
 		if !strings.Contains(dashboardHTML, item) {
@@ -1627,14 +1756,14 @@ func TestDashboardPricingLastSavedContract(t *testing.T) {
 }
 
 func TestDashboardLocalesCatalog(t *testing.T) {
-	// All four locale codes must be embedded in the HTML.
+	// All seven locale codes must be embedded in the HTML.
 	for _, code := range []string{"en", "zh-CN", "zh-TW", "ru", "vi", "ko", "tr"} {
 		if !strings.Contains(dashboardHTML, `"`+code+`"`) {
 			t.Fatalf("dashboardHTML missing locale code %q", code)
 		}
 	}
 
-	// The embedded JSON blob must decode to a map containing all four locales
+	// The embedded JSON blob must decode to a map containing all seven locales
 	// with the required base keys.
 	const marker = "/*LOCALE_PLACEHOLDER*/"
 	if strings.Contains(dashboardHTML, marker) {
@@ -1662,6 +1791,11 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		"chart.noCalls",
 		"chart.noRequests",
 		"table.cacheHitRate",
+		"table.dimensions.subtitle",
+		"pagination.count",
+		"pagination.countRange",
+		"model.groups",
+		"model.groupsRange",
 		"sourceFilter.label",
 		"sourceFilter.all",
 		"range.quickRanges",
@@ -1700,6 +1834,8 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		"sort.descending",
 		"model.untitled",
 		"pricing.title",
+		"pricing.lastSyncTime",
+		"pricing.syncStats",
 		"button.addPricing",
 		"button.saveSyncSettings",
 		"pricing.providerPriorityHelp",
@@ -1741,6 +1877,9 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		"pricing.lastSaved",
 		"pricing.lastSavedNone",
 		"pricing.restoreReferenceHint",
+		"pricing.lockSummaryTip",
+		"infoTip.moreInfo",
+		"infoTip.moreInfoAbout",
 		"pricing.addTier",
 		"error.missingModelId",
 		"analysis.title",
@@ -2059,7 +2198,7 @@ func TestDashboardAnalysisHasZoomScrollbar(t *testing.T) {
 		`initializeAnalysisScrollbar();initializeAnalysisTooltipDelegation();`,
 		`thumb.addEventListener('pointerdown',function(event){drag={x:event.clientX,start:analysisZoom.start,all:lastAnalysis};`,
 		`scrollbar.addEventListener('pointerdown',function(event){if(event.target===thumb||lastAnalysis.length<2)return;`,
-		`.chart-wrap{position:relative;display:grid;grid-template-rows:minmax(0,1fr) auto auto`,
+		`.chart-wrap{position:relative;display:grid;grid-template-rows:minmax(0,1fr) auto;`,
 	} {
 		if !strings.Contains(html, required) {
 			t.Fatalf("dashboard missing analysis zoom scrollbar contract %q", required)

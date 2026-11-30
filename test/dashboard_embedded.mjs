@@ -35,11 +35,15 @@ const host = startDashboardServer({
     // the root element, with the dashboard mounted in an iframe.
     if (url.pathname === '/parent') {
       const embed = url.searchParams.get('embed') ?? '';
+      const mobile = url.searchParams.get('mobile') === '1';
+      const frameStyle = mobile
+        ? 'width:100vw;height:100dvh;border:0;display:block'
+        : 'width:1200px;height:800px;border:0';
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       response.end(`<!doctype html>
 <html lang="zh-TW" data-theme="white">
-<head><meta charset="utf-8"><style>:root{--bg-secondary:${PARENT_BACKGROUND}}</style></head>
-<body><iframe id="dash" src="${embed}" style="width:1200px;height:800px;border:0"></iframe></body>
+<head><meta charset="utf-8">${mobile ? '<meta name="viewport" content="width=device-width,initial-scale=1">' : ''}<style>:root{--bg-secondary:${PARENT_BACKGROUND}}${mobile ? 'body{margin:0}' : ''}</style></head>
+<body><iframe id="dash" src="${embed}" style="${frameStyle}"></iframe></body>
 </html>`);
       return true;
     }
@@ -49,7 +53,11 @@ const host = startDashboardServer({
 const dashboardURL = await host.ready;
 const origin = new URL(dashboardURL).origin;
 const parentURL = `${origin}/parent?embed=${encodeURIComponent(dashboardURL)}`;
-const browser = await chromium.launch({ executablePath: chromePath, headless: true });
+const browser = await chromium.launch({
+  executablePath: chromePath,
+  headless: true,
+  ignoreDefaultArgs: ['--hide-scrollbars'],
+});
 
 try {
   // The emulated navigator locale is en-US on purpose: without the parent
@@ -168,7 +176,6 @@ try {
 
   // Full locale cycle: API-key filter, dimension table, currency button and
   // the live status line must follow every parent switch and stay rendered.
-  const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const assertLocale = async (code) => {
     const catalog = catalogs[code];
     await page.evaluate((next) => { document.documentElement.lang = next; }, code);
@@ -182,7 +189,6 @@ try {
       filterTitle: document.getElementById('apiKeyFilterButton')?.getAttribute('title'),
       headers: Array.from(document.querySelectorAll('#dimensionHeaders th')).map((node) => node.textContent),
       groupCount: document.getElementById('groupCount')?.textContent,
-      tableSubtitle: document.getElementById('tableSubtitle')?.textContent,
       costTitle: document.getElementById('costCurrencyButton')?.getAttribute('title'),
       costAria: document.getElementById('costCurrencyButton')?.getAttribute('aria-label'),
       status: document.getElementById('status')?.textContent,
@@ -196,14 +202,6 @@ try {
     const wantGroupCount = catalog['model.groups'].replace('{count}', '1');
     if (snapshot.groupCount !== wantGroupCount) {
       throw new Error(`[${code}] group count = ${JSON.stringify(snapshot.groupCount)}, want ${JSON.stringify(wantGroupCount)}`);
-    }
-    // After groups load, the subtitle renders the pivot status: match the
-    // localized template with the split dimension list wildcarded and the
-    // fixture's row/request counts pinned (1 row · 2 requests).
-    const [pivotPrefix, pivotRest] = catalog['table.dimensions.pivotStatus'].split('{dims}');
-    const pivotPattern = '^' + escapeRegExp(pivotPrefix) + '[\\s\\S]*' + escapeRegExp(pivotRest.replace('{rows}', '1').replace('{requests}', '2')) + '$';
-    if (!new RegExp(pivotPattern).test(snapshot.tableSubtitle || '')) {
-      throw new Error(`[${code}] table subtitle = ${JSON.stringify(snapshot.tableSubtitle)}, want the localized pivot status matching /${pivotPattern}/`);
     }
     const wantCostTitle = catalog['currency.switch'].replace('{value}', '￥');
     if (snapshot.costTitle !== wantCostTitle) {
@@ -224,6 +222,183 @@ try {
   };
   for (const code of switchOrder) {
     await assertLocale(code);
+  }
+
+  // An open info-tip bubble must follow live host language switches.
+  await dashFrame().locator('#healthInfoTip').click();
+  await dashFrame().waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.evaluate(() => { document.documentElement.lang = 'en'; });
+  await dashFrame().waitForFunction((want) => {
+    const bubble = document.querySelector('.info-tip-bubble');
+    return bubble && bubble.textContent === want;
+  }, catalogs.en['health.subtitle'], { timeout: 5000 });
+  await dashFrame().locator('#healthInfoTip').click();
+  if ((await dashFrame().locator('.info-tip-bubble').count()) !== 0) {
+    throw new Error('clicking open info-tip trigger did not toggle it closed');
+  }
+  await page.evaluate(() => { document.documentElement.lang = 'zh-CN'; });
+  await dashFrame().waitForFunction((want) => document.querySelector('#pricingButton .button-label')?.textContent === want, catalogs['zh-CN']['button.pricing'], { timeout: 5000 });
+
+  // Embedded iframe modal layout stability (desktop + nested dialog + Escape close):
+  // the iframe owns an 8px custom scrollbar; opening and closing #pricingDialog or a
+  // nested modal must keep .shell width/left exact (0px reflow) and clear --modal-scrollbar-gap.
+  async function assertIframeModalStability(frame, pageRef, label, expectCoarseTouch) {
+    const readMetrics = () => frame.evaluate(() => {
+      const shell = document.querySelector('.shell').getBoundingClientRect();
+      return {
+        innerW: window.innerWidth,
+        clientW: document.documentElement.clientWidth,
+        scrollH: document.documentElement.scrollHeight,
+        shellLeft: shell.left,
+        shellWidth: shell.width,
+        gapVar: document.documentElement.style.getPropertyValue('--modal-scrollbar-gap'),
+        activeId: document.activeElement ? document.activeElement.id : '',
+        searchFontSize: getComputedStyle(document.getElementById('priceSearch')).fontSize,
+        editModelFontSize: getComputedStyle(document.getElementById('priceEditModel')).fontSize,
+      };
+    });
+    const before = await readMetrics();
+    if (before.innerW <= before.clientW) {
+      throw new Error(`[${label}] expected iframe to have layout scrollbar before modal test: ${JSON.stringify(before)}`);
+    }
+    const expectedGap = `${before.innerW - before.clientW}px`;
+    await frame.locator('#pricingButton').click();
+    await frame.waitForFunction(() => document.getElementById('pricingDialog').open && document.getElementById('pricingDialog').classList.contains('is-open'));
+    const open = await readMetrics();
+    if (Math.abs(open.shellWidth - before.shellWidth) > 0.01 || Math.abs(open.shellLeft - before.shellLeft) > 0.01 || open.gapVar !== expectedGap) {
+      throw new Error(`[${label}] opening pricing modal caused layout shift: before=${JSON.stringify(before)} open=${JSON.stringify(open)}`);
+    }
+    if (expectCoarseTouch) {
+      if (open.activeId === 'priceSearch') {
+        throw new Error(`[${label}] coarse touch viewport must not auto-focus #priceSearch on modal open`);
+      }
+      if (open.searchFontSize !== '16px') {
+        throw new Error(`[${label}] mobile iframe #priceSearch fontSize = ${open.searchFontSize}, want 16px`);
+      }
+    } else if (open.activeId !== 'priceSearch') {
+      throw new Error(`[${label}] desktop pricing modal must still auto-focus #priceSearch, got ${open.activeId}`);
+    }
+    // Open nested #priceEditDialog and close it; parent gap compensation must remain active.
+    await frame.locator('#addPriceEntry').click();
+    await frame.waitForFunction(() => document.getElementById('priceEditDialog').open);
+    const nested = await readMetrics();
+    if (Math.abs(nested.shellWidth - before.shellWidth) > 0.01 || Math.abs(nested.shellLeft - before.shellLeft) > 0.01 || nested.gapVar !== expectedGap) {
+      throw new Error(`[${label}] nested pricing edit modal changed gap or layout: ${JSON.stringify(nested)}`);
+    }
+    if (expectCoarseTouch && nested.editModelFontSize !== '16px') {
+      throw new Error(`[${label}] mobile iframe #priceEditModel fontSize = ${nested.editModelFontSize}, want 16px`);
+    }
+    await frame.locator('#priceEditCancel').click();
+    await frame.waitForFunction(() => !document.getElementById('priceEditDialog').open);
+    const afterNested = await readMetrics();
+    if (afterNested.gapVar !== expectedGap || Math.abs(afterNested.shellWidth - before.shellWidth) > 0.01) {
+      throw new Error(`[${label}] closing nested modal must preserve outer gap compensation: ${JSON.stringify(afterNested)}`);
+    }
+    await pageRef.keyboard.press('Escape');
+    await frame.waitForFunction(() => !document.getElementById('pricingDialog').open);
+    const afterClose = await readMetrics();
+    if (Math.abs(afterClose.shellWidth - before.shellWidth) > 0.01 || Math.abs(afterClose.shellLeft - before.shellLeft) > 0.01 || afterClose.gapVar !== '') {
+      throw new Error(`[${label}] closing pricing modal caused layout shift or left residual gap: ${JSON.stringify(afterClose)}`);
+    }
+  }
+
+  await assertIframeModalStability(dashFrame(), page, 'desktop-iframe', false);
+
+  const mobileContext = await browser.newContext({
+    locale: 'zh-CN',
+    timezoneId: 'UTC',
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+  });
+  try {
+    const mobilePage = await mobileContext.newPage();
+    mobilePage.on('pageerror', (error) => pageErrors.push(String(error.stack || error).slice(0, 500)));
+    mobilePage.on('console', (msg) => {
+      if (msg.type() === 'error') pageErrors.push('mobile-console@' + (msg.location()?.url || '') + ':' + (msg.location()?.lineNumber ?? 0) + ' ' + msg.text().slice(0, 300));
+    });
+    await mobilePage.clock.install({ time: new Date('2026-08-23T12:00:00.000Z') });
+    await mobilePage.goto(`${parentURL}&mobile=1`, { waitUntil: 'domcontentloaded' });
+    const mobileFrame = () => mobilePage.frames().find((frame) => frame !== mobilePage.mainFrame());
+    await mobilePage.frameLocator('#dash').locator('#authView').waitFor({ state: 'visible' });
+    await authenticate(mobilePage, { managementBase: host.managementBase, key: GOOD_KEY, frame: mobileFrame() });
+    await assertIframeModalStability(mobileFrame(), mobilePage, 'mobile-touch-iframe', true);
+
+    // Touch mobile info-tip assertions: static #healthPanel and .dimension-panel keep no subtitle nodes,
+    // tapping #healthInfoTip and #dimensionTableInfoTip opens viewport-clamped bubbles, and tapping a
+    // sync-field info-tip does not focus its textarea.
+    const mFrame = mobileFrame();
+    const removedSubtitles = await mFrame.evaluate(() => ({
+      healthScope: document.getElementById('healthScope'),
+      tableSubtitle: document.getElementById('tableSubtitle'),
+    }));
+    if (removedSubtitles.healthScope !== null || removedSubtitles.tableSubtitle !== null) {
+      throw new Error(`static panels must not render #healthScope or #tableSubtitle: ${JSON.stringify(removedSubtitles)}`);
+    }
+    for (const tipId of ['healthInfoTip', 'dimensionTableInfoTip']) {
+      await mFrame.locator('#' + tipId).scrollIntoViewIfNeeded();
+      await mFrame.locator('#' + tipId).tap();
+      await mFrame.waitForSelector('.info-tip-bubble', { state: 'visible' });
+      const mobileTipBox = await mFrame.evaluate(() => {
+        const r = document.querySelector('.info-tip-bubble')?.getBoundingClientRect();
+        return r ? { left: r.left, right: r.right, vw: window.innerWidth } : null;
+      });
+      if (!mobileTipBox || mobileTipBox.left < 7 || mobileTipBox.right > mobileTipBox.vw - 7) {
+        throw new Error(`mobile touch #${tipId} bubble clipped outside frame: ${JSON.stringify(mobileTipBox)}`);
+      }
+      await mFrame.locator('#' + tipId).tap();
+    }
+    await mFrame.locator('#pricingButton').tap();
+    await mFrame.waitForFunction(() => document.getElementById('pricingDialog').open && document.getElementById('pricingDialog').classList.contains('is-open'));
+    // Simulate host floating mobile capsules and a scrolled outer page: the pricing dialog must dynamically stay clear below the capsules.
+    const capsuleClearance = await mobilePage.evaluate(() => {
+      const header = document.createElement('header');
+      header.className = 'main-header';
+      header.style.cssText = 'position:fixed;top:0;left:0;right:0;height:74px;z-index:100;pointer-events:none';
+      const rightCap = document.createElement('div');
+      rightCap.className = 'header-actions';
+      rightCap.style.cssText = 'position:absolute;top:12px;right:12px;width:168px;height:48px';
+      header.appendChild(rightCap);
+      document.body.appendChild(header);
+      const dash = document.getElementById('dash');
+      const prevStyle = dash.getAttribute('style') || '';
+      dash.style.position = 'relative';
+      dash.style.top = '-50px';
+      window.dispatchEvent(new Event('scroll'));
+      const capBottom = rightCap.getBoundingClientRect().bottom;
+      const frameTop = dash.getBoundingClientRect().top;
+      const dlgTop = dash.contentDocument.getElementById('pricingDialog').getBoundingClientRect().top;
+      const result = { capBottom, frameTop, dlgTop, screenDlgTop: frameTop + dlgTop };
+      dash.setAttribute('style', prevStyle);
+      header.remove();
+      window.dispatchEvent(new Event('resize'));
+      return result;
+    });
+    if (capsuleClearance.screenDlgTop < capsuleClearance.capBottom + 8) {
+      throw new Error(`embedded mobile pricing dialog overlapped host capsule: ${JSON.stringify(capsuleClearance)}`);
+    }
+    await mFrame.locator('#pricingTabSyncBtn').tap();
+    await mFrame.locator('#ignoredSuffixesInfoTip').tap();
+    await mFrame.waitForSelector('.info-tip-bubble', { state: 'visible' });
+    const touchSyncState = await mFrame.evaluate(() => ({
+      activeId: document.activeElement?.id || '',
+      insideDialog: Boolean(document.getElementById('pricingDialog')?.contains(document.querySelector('.info-tip-bubble'))),
+      titleSameRow: (() => {
+        const h2 = document.querySelector('#pricingDialog .pricing-title-row h2')?.getBoundingClientRect();
+        const tip = document.getElementById('pricingLockInfoTip')?.getBoundingClientRect();
+        return Boolean(h2 && tip && Math.abs((h2.top + h2.height / 2) - (tip.top + tip.height / 2)) < 12);
+      })(),
+    }));
+    if (touchSyncState.activeId === 'ignoredSuffixes' || !touchSyncState.insideDialog || !touchSyncState.titleSameRow) {
+      throw new Error(`mobile touch sync info-tip regression: ${JSON.stringify(touchSyncState)}`);
+    }
+    await mobilePage.keyboard.press('Escape');
+    await mFrame.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0 && document.getElementById('pricingDialog').open);
+    await mFrame.locator('#cancelPricing').tap();
+    await mFrame.waitForFunction(() => !document.getElementById('pricingDialog').open);
+  } finally {
+    await mobileContext.close();
   }
 
   if (pageErrors.length) {

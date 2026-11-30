@@ -182,7 +182,7 @@ func (r *pluginRuntime) registerManagement(raw []byte) (managementRegistrationRe
 			{
 				Path:        "/dashboard",
 				Menu:        "Tokens Statistic",
-				Description: "记录并分析各模型的 Token 消耗、费用与响应延迟。",
+				Description: "统计各模型的 Token 消耗、费用、成功率与响应延迟。",
 			},
 		},
 	}, nil

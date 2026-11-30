@@ -94,6 +94,7 @@ try {
   };
   const isUntitled = (q) => q.model === '__untitled__';
 
+  check('subtitle hidden before drill-down', await page.locator('#analysisSubtitle').isHidden());
   const beforeDrill = sentQueries.length;
   const beforeClick = allRequests.length;
   await page.locator('.model-cell', { hasText: untitledLabel }).first().click();
@@ -104,6 +105,7 @@ try {
   check('drill-down does not send the localized label', !sentQueries.some((q) => q.model === untitledLabel), JSON.stringify(sentQueries));
 
   const subtitle = await page.locator('#analysisSubtitle').textContent();
+  check('subtitle visible during drill-down', await page.locator('#analysisSubtitle').isVisible());
   check('subtitle shows the drill-down label', subtitle.includes(untitledLabel), subtitle);
   check('reset button visible', await page.locator('#resetModelButton').isVisible());
 
@@ -119,6 +121,7 @@ try {
   const resetCleared = await waitSent((q) => q.model === null, beforeReset);
   check('reset reloads groups and requests without a model filter', resetCleared, JSON.stringify(sentQueries.slice(beforeReset)));
   check('reset hides the button', await page.locator('#resetModelButton').isHidden());
+  check('subtitle hidden after reset', await page.locator('#analysisSubtitle').isHidden());
   check('subtitle restored', !(await page.locator('#analysisSubtitle').textContent()).includes(untitledLabel));
 
   check('no page errors', pageErrors.length === 0, pageErrors.join(' | '));

@@ -36,7 +36,7 @@ const host = startDashboardServer({
       },
       revision: 3,
       sync_settings: { provider_priority: [], ignored_suffixes: [], mappings: [] },
-      last_sync: null,
+      last_sync: { completed_at: '2026-08-23T15:20:44.000Z', observed: 3, matched: 3, unmatched: 0, created: 1, updated: 2 },
     },
     exchangeRate: { schema_version: 1, base: 'USD', quote: 'CNY', rate: 7.5, effective_at: '2026-08-23T12:00:00.000Z', fetched_at: '2026-08-23T12:00:00.000Z', source: 'test', stale: false },
     modelsCatalog: { object: 'list', data: [{ id: MANUAL_MODEL }, { id: REFERENCE_MODEL }, { id: 'pricing-browser-model' }] },
@@ -65,6 +65,12 @@ const host = startDashboardServer({
       });
       return true;
     }
+    if (url.pathname === `${managementBase}/requests` && url.searchParams.get('limit') === '1') {
+      const base = defaultFixtures({ model: 'pricing-browser-model' }).requests;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ...base, total: 3, items: base.items.slice(0, 1), limit: 1 }));
+      return true;
+    }
     if (url.pathname === `${managementBase}/costs`) {
       const priced = capturedPut.some((p) => p.prices && p.prices['pricing-browser-model']);
       response.writeHead(200, { 'content-type': 'application/json' });
@@ -72,9 +78,15 @@ const host = startDashboardServer({
         ? {
             summary: { requests: 2, priced_requests: 2, unpriced_requests: 0, total_usd: 1.23 },
             models: [{ model: 'pricing-browser-model', provider: 'openai', requests: 2, priced_requests: 2, unpriced_requests: 0, input_usd: 0.5, output_usd: 0.73, cache_read_usd: 0, cache_creation_usd: 0, total_usd: 1.23 }],
+            missing_prices: [],
             price_book_revision: 8,
           }
-        : { summary: { requests: 2, priced_requests: 0, unpriced_requests: 2 }, models: [], price_book_revision: 3 }));
+        : {
+            summary: { requests: 2, priced_requests: 0, unpriced_requests: 2 },
+            models: [],
+            missing_prices: [{ model: 'pricing-browser-model', provider: 'openai', requests: 2 }],
+            price_book_revision: 3,
+          }));
       return true;
     }
     return false;
@@ -94,6 +106,24 @@ try {
 
   await authenticate(page, { managementBase: host.managementBase, key: GOOD_KEY });
 
+  // Main status line must show Range -> Last call (with HH:mm:ss) -> Last refreshed without price coverage/book noise, and info-tip icons must not use help cursor.
+  const mainStatusAndTips = await page.evaluate(() => {
+    const statusText = document.getElementById('status')?.textContent || '';
+    const cursors = Array.from(document.querySelectorAll('.info-tip')).map((el) => ({ id: el.id, cursor: getComputedStyle(el).cursor }));
+    return { statusText, cursors };
+  });
+  const sText = mainStatusAndTips.statusText;
+  const idxRange = sText.indexOf('范围：');
+  const idxLastCall = sText.indexOf('最近调用：');
+  const idxRefreshed = sText.indexOf('上次刷新：');
+  if (idxRange < 0 || idxLastCall <= idxRange || idxRefreshed <= idxLastCall || !/最近调用：\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}/.test(sText) || /价格覆盖|未定价|价格簿/.test(sText)) {
+    throw new Error(`main status line format regression: ${JSON.stringify(sText)}`);
+  }
+  const helpTips = mainStatusAndTips.cursors.filter((item) => item.cursor === 'help');
+  if (mainStatusAndTips.cursors.length < 11 || helpTips.length > 0) {
+    throw new Error(`info-tip buttons must not use help cursor: ${JSON.stringify(mainStatusAndTips.cursors)}`);
+  }
+
   // Open the pricing dialog straight from the toolbar button.
   await page.locator('#pricingButton').click();
   await page.waitForFunction(() => document.getElementById('pricingDialog') && document.getElementById('pricingDialog').open);
@@ -102,14 +132,81 @@ try {
     throw new Error('pricing dialog must open from the toolbar button');
   }
 
-  // Desktop pricing dialog reserves top safe clearance (>= 80px) with flush toolbar actions.
+  // Desktop pricing dialog reserves top safe clearance (>= 80px), keeps dialog#pricingDialog transparent and transform-free while .dialog-body carries the rounded card shell (overflow-x hidden, overflow-y auto without scrollbars at normal height), and rounds the price table box.
   const desktopGeometry = await page.evaluate(() => {
-    const dlg = document.getElementById('pricingDialog').getBoundingClientRect();
+    const dlgEl = document.getElementById('pricingDialog');
+    const bodyEl = dlgEl.querySelector('.dialog-body');
+    const dlg = dlgEl.getBoundingClientRect();
+    const dlgStyle = getComputedStyle(dlgEl);
+    const bodyStyle = getComputedStyle(bodyEl);
     const actionsStyle = getComputedStyle(document.querySelector('#pricingDialog .pricing-toolbar-actions'));
-    return { top: dlg.top, marginRight: actionsStyle.marginRight };
+    const tableScrollStyle = getComputedStyle(document.querySelector('#pricingDialog .price-table-scroll'));
+    const bodyFont = getComputedStyle(document.body).fontFamily;
+    const syncTextareaFont = getComputedStyle(document.getElementById('providerPriority')).fontFamily;
+    return {
+      top: dlg.top,
+      dialogBg: dlgStyle.backgroundColor,
+      dialogTransform: dlgStyle.transform,
+      bodyOverflowX: bodyStyle.overflowX,
+      bodyOverflowY: bodyStyle.overflowY,
+      bodyScrollH: bodyEl.scrollHeight,
+      bodyClientH: bodyEl.clientHeight,
+      bodyRadius: bodyStyle.borderRadius,
+      marginRight: actionsStyle.marginRight,
+      tableRadius: tableScrollStyle.borderRadius,
+      bodyFont,
+      syncTextareaFont,
+      providerPriority: document.getElementById('providerPriority').value,
+      ignoredSuffixes: document.getElementById('ignoredSuffixes').value,
+    };
   });
   if (desktopGeometry.top < 80) {
     throw new Error(`desktop pricing dialog must reserve top safe offset (>= 80px), got ${JSON.stringify(desktopGeometry)}`);
+  }
+  if (desktopGeometry.dialogBg !== 'rgba(0, 0, 0, 0)' || desktopGeometry.dialogTransform !== 'none' || desktopGeometry.bodyOverflowX !== 'hidden' || desktopGeometry.bodyOverflowY !== 'auto' || desktopGeometry.bodyScrollH > desktopGeometry.bodyClientH || desktopGeometry.bodyRadius !== '13px') {
+    throw new Error(`desktop pricing dialog must keep transparent transform-free shell with rounded .dialog-body and no normal-height scrollbar, got ${JSON.stringify(desktopGeometry)}`);
+  }
+  if (desktopGeometry.tableRadius !== '10px') {
+    throw new Error(`price table scroll box must have 10px border-radius, got ${desktopGeometry.tableRadius}`);
+  }
+  if (desktopGeometry.syncTextareaFont !== desktopGeometry.bodyFont) {
+    throw new Error(`sync textarea must inherit body font-family: textarea=${desktopGeometry.syncTextareaFont} body=${desktopGeometry.bodyFont}`);
+  }
+  if (!desktopGeometry.providerPriority.includes('openai') || !desktopGeometry.ignoredSuffixes.includes('-thinking')) {
+    throw new Error(`sync settings defaults must populate on open even when server returns empty arrays: ${JSON.stringify(desktopGeometry)}`);
+  }
+
+  // Desktop pricing tags must use two explicit rows: [revision, coverage, syncStats] on row 1, [lastSync, lastSave, missingPrice] on row 2.
+  const desktopTags = await page.evaluate(() => {
+    const ids = ['priceRevision', 'priceCoverageStatus', 'lastSyncSummaryStatus', 'lastSyncStatus', 'lastSaveStatus', 'missingPriceStatus'];
+    const rects = {};
+    const texts = {};
+    const hidden = {};
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      rects[id] = el.getBoundingClientRect();
+      texts[id] = el.textContent;
+      hidden[id] = el.hidden || getComputedStyle(el).display === 'none';
+    }
+    return { rects, texts, hidden };
+  });
+  if (desktopTags.hidden.lastSyncSummaryStatus || desktopTags.hidden.missingPriceStatus) {
+    throw new Error(`synced book with missing prices must show both sync summary and missing price chips: ${JSON.stringify(desktopTags.hidden)}`);
+  }
+  if (Math.abs(desktopTags.rects.priceRevision.top - desktopTags.rects.priceCoverageStatus.top) > 2 || Math.abs(desktopTags.rects.priceRevision.top - desktopTags.rects.lastSyncSummaryStatus.top) > 2) {
+    throw new Error(`desktop pricing tags row 1 misaligned: ${JSON.stringify(desktopTags.rects)}`);
+  }
+  if (desktopTags.rects.lastSyncStatus.top <= desktopTags.rects.priceRevision.bottom - 1 || Math.abs(desktopTags.rects.lastSyncStatus.top - desktopTags.rects.lastSaveStatus.top) > 2 || Math.abs(desktopTags.rects.lastSyncStatus.top - desktopTags.rects.missingPriceStatus.top) > 2) {
+    throw new Error(`desktop pricing tags row 2 misaligned: ${JSON.stringify(desktopTags.rects)}`);
+  }
+  if (!(desktopTags.rects.priceRevision.left < desktopTags.rects.priceCoverageStatus.left && desktopTags.rects.priceCoverageStatus.left < desktopTags.rects.lastSyncSummaryStatus.left) || !(desktopTags.rects.lastSyncStatus.left < desktopTags.rects.lastSaveStatus.left && desktopTags.rects.lastSaveStatus.left < desktopTags.rects.missingPriceStatus.left)) {
+    throw new Error(`desktop pricing tags horizontal order mismatch: ${JSON.stringify(desktopTags.rects)}`);
+  }
+  if (!desktopTags.texts.lastSyncSummaryStatus.includes('来源模型') || !desktopTags.texts.lastSyncSummaryStatus.includes('匹配') || !desktopTags.texts.lastSyncSummaryStatus.includes('未匹配') || desktopTags.texts.lastSyncSummaryStatus.includes('待处理') || desktopTags.texts.lastSyncSummaryStatus.includes('错误/')) {
+    throw new Error(`sync stats chip copy regression: ${JSON.stringify(desktopTags.texts.lastSyncSummaryStatus)}`);
+  }
+  if (!/^上次同步 \d{4}\/\d{1,2}\/\d{1,2} \d{2}:\d{2}:\d{2}$/.test(desktopTags.texts.lastSyncStatus)) {
+    throw new Error(`lastSyncStatus must show concise timestamp chip, got ${JSON.stringify(desktopTags.texts.lastSyncStatus)}`);
   }
   if (desktopGeometry.marginRight !== '0px') {
     throw new Error(`pricing toolbar actions must not retain dead right margin, got ${desktopGeometry.marginRight}`);
@@ -171,6 +268,18 @@ try {
   }));
   if (lockState.manualRemoveDisabled || !lockState.referenceRemoveDisabled || lockState.manualRestoreDisabled || !lockState.referenceRestoreDisabled) {
     throw new Error(`reference rows must lock removal/restore, manual rows must allow both: ${JSON.stringify(lockState)}`);
+  }
+
+  // Hovering an enabled desktop inline .link.danger delete button must keep transparent background and red text (never inherit solid button.control.danger fill).
+  await page.locator('#priceList tr[data-model="openai/gpt-test"] .remove-model-price').hover();
+  await page.waitForTimeout(220);
+  const desktopDangerHover = await page.evaluate(() => {
+    const st = getComputedStyle(document.querySelector('#priceList tr[data-model="openai/gpt-test"] .remove-model-price'));
+    return { color: st.color, bg: st.backgroundColor };
+  });
+  await page.mouse.move(5, 5);
+  if (desktopDangerHover.bg !== 'rgba(0, 0, 0, 0)' || desktopDangerHover.color === 'rgb(255, 255, 255)') {
+    throw new Error(`desktop .link.danger hover must remain a transparent red link: ${JSON.stringify(desktopDangerHover)}`);
   }
 
   // Inline validation errors must show inside #priceEditDialog (not behind it in #pricingDialog).
@@ -266,7 +375,17 @@ try {
   if (!capturedSync.length || capturedSync[0].source !== 'models.dev' || !capturedSync[0].sync_settings) {
     throw new Error(`sync must POST a models.dev request with sync settings, got ${JSON.stringify(capturedSync)}`);
   }
-  await page.waitForFunction(() => document.getElementById('priceRevision').textContent.indexOf('5') >= 0, undefined, { timeout: 5000 });
+  const syncTimestampCheck = await page.evaluate(() => ({
+    lastSync: document.getElementById('lastSyncStatus').textContent,
+    providerPriority: document.getElementById('providerPriority').value,
+    ignoredSuffixes: document.getElementById('ignoredSuffixes').value,
+  }));
+  if (!/\d{2}:\d{2}:\d{2}/.test(syncTimestampCheck.lastSync)) {
+    throw new Error(`lastSyncStatus must include HH:mm:ss time precision, got ${JSON.stringify(syncTimestampCheck.lastSync)}`);
+  }
+  if (!syncTimestampCheck.providerPriority.includes('openai') || !syncTimestampCheck.ignoredSuffixes.includes('-thinking')) {
+    throw new Error(`sync settings inputs must retain populated defaults after sync: ${JSON.stringify(syncTimestampCheck)}`);
+  }
 
   // Switch back to Price list and verify custom confirm modal on Restore (both cancel and confirm).
   await page.locator('#pricingTabListBtn').click();
@@ -379,9 +498,99 @@ try {
   resolveRecoveryPrices();
   await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && !document.querySelector('#priceList tr[data-model="openai/gpt-added"]'), undefined, { timeout: 5000 });
 
-  // Close pricing dialog and verify Tokens Analysis (1:1 bars + axis units + tooltip) on desktop & mobile.
-  await page.locator('#cancelPricing').click();
-  await page.waitForFunction(() => !document.getElementById('pricingDialog').open);
+  // Info-tips inside modal <dialog> must mount inside the dialog (Top Layer), keep the modal open when dismissed via Escape, and close on tab switch.
+  await page.locator('#pricingLockInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  const dialogTipState = await page.evaluate(() => {
+    const bubble = document.querySelector('.info-tip-bubble');
+    const dlg = document.getElementById('pricingDialog');
+    const rect = bubble ? bubble.getBoundingClientRect() : null;
+    return {
+      insideDialog: Boolean(bubble && dlg && dlg.contains(bubble)),
+      withinViewport: Boolean(rect && rect.left >= 7 && rect.right <= window.innerWidth - 7),
+      textLen: bubble ? bubble.textContent.trim().length : 0,
+    };
+  });
+  if (!dialogTipState.insideDialog || !dialogTipState.withinViewport || dialogTipState.textLen < 10) {
+    throw new Error(`dialog info-tip must mount inside Top Layer and clamp to viewport: ${JSON.stringify(dialogTipState)}`);
+  }
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(80);
+  const afterTipEscape = await page.evaluate(() => ({
+    bubbleCount: document.querySelectorAll('.info-tip-bubble').length,
+    dialogOpen: document.getElementById('pricingDialog').open,
+  }));
+  if (afterTipEscape.bubbleCount !== 0 || !afterTipEscape.dialogOpen) {
+    throw new Error(`first Escape must dismiss only the info-tip and keep #pricingDialog open: ${JSON.stringify(afterTipEscape)}`);
+  }
+  await page.locator('#pricingTabSyncBtn').click();
+  // Hovering from one info-tip directly onto a sibling must switch immediately and still close when the pointer leaves.
+  const priBox = await page.locator('#providerPriorityInfoTip').boundingBox();
+  const sufBox = await page.locator('#ignoredSuffixesInfoTip').boundingBox();
+  await page.mouse.move(priBox.x + priBox.width / 2, priBox.y + priBox.height / 2);
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible', timeout: 2000 });
+  await page.mouse.move(sufBox.x + sufBox.width / 2, sufBox.y + sufBox.height / 2);
+  await page.waitForFunction(() => document.getElementById('ignoredSuffixesInfoTip')?.getAttribute('data-state') === 'open' && !document.getElementById('providerPriorityInfoTip')?.hasAttribute('data-state'), undefined, { timeout: 2000 });
+  await page.mouse.move(5, 5);
+  await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 2000 });
+
+  await page.locator('#providerPriorityInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.locator('#pricingTabListBtn').click();
+  if ((await page.locator('.info-tip-bubble').count()) !== 0) {
+    throw new Error('switching pricing tabs must close open sync-tab info-tip');
+  }
+
+  // Opening a nested modal via keyboard while an info-tip is pinned must dismiss the old bubble so Escape closes the nested modal.
+  await page.locator('#pricingLockInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.locator('#addPriceEntry').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.getElementById('priceEditDialog').open && document.querySelectorAll('.info-tip-bubble').length === 0);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.getElementById('priceEditDialog').open);
+
+  // Rapid double-Escape (20ms apart) must dismiss the info-tip on the first press and close #pricingDialog on the second.
+  await page.locator('#pricingLockInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(20);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.getElementById('pricingDialog').open && document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 5000 });
+
+  // Clicking an info-tip while an unrelated dropdown menu is open must dismiss the menu so overlays do not stack.
+  await page.locator('#exportButton').click();
+  await page.locator('#exportMenu').waitFor({ state: 'visible' });
+  await page.locator('#healthInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.waitForFunction(() => document.getElementById('exportMenu').hidden, undefined, { timeout: 2000 });
+  // Opening a dropdown or date popover via keyboard while an info-tip is pinned must dismiss the info-tip so Escape closes the new overlay.
+  await page.locator('#exportButton').focus();
+  await page.keyboard.press('Enter');
+  await page.locator('#exportMenu').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 2000 });
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('exportMenu').hidden, undefined, { timeout: 2000 });
+  await page.locator('#healthInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.locator('#rangeButton').focus();
+  await page.keyboard.press('Enter');
+  await page.locator('#dateRangePopover').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 2000 });
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.getElementById('dateRangePopover').hidden, undefined, { timeout: 2000 });
+
+  // A keyboard-focused info-tip must close once its trigger scrolls out of the viewport.
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.locator('#resetButton').focus();
+  for (let i = 0; i < 15; i++) {
+    await page.keyboard.press('Tab');
+    if (await page.evaluate(() => document.activeElement?.id === 'healthInfoTip')) break;
+  }
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.evaluate(() => window.scrollTo(0, 900));
+  await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 2000 });
+  await page.evaluate(() => window.scrollTo(0, 0));
 
   const desktopAnalysis = await page.evaluate(() => {
     const svg = document.getElementById('analysisChart');
@@ -421,10 +630,94 @@ try {
   }
   await page.locator('.series-key-button[data-series="totalTokens"]').click();
 
+  // Verify desktop request & model table toolbar order (no center gap, filter labels removed, concise single-page / ranged multi-page counts).
+  const desktopToolbars = await page.evaluate(() => {
+    const xOf = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const target = el.tagName === 'SELECT' ? (el.closest('.enhanced-select')?.querySelector('.enhanced-select-button') || el) : el;
+      return Math.round(target.getBoundingClientRect().left);
+    };
+    return {
+      reqFilterLabels: document.querySelectorAll('.request-panel .request-filters label').length,
+      reqSourceAria: document.getElementById('requestSourceFilter')?.getAttribute('aria-label') || '',
+      reqOrder: [
+        xOf('#requestSourceFilter'),
+        xOf('#requestModelFilter'),
+        xOf('#requestResultFilter'),
+        xOf('#requestColumnsButton'),
+        xOf('#requestPrev'),
+        xOf('#requestNext'),
+        xOf('.request-panel .page-size-control'),
+        xOf('#requestCount'),
+      ],
+      reqGapBetweenColumnsAndPrev: Math.round(
+        document.getElementById('requestPrev').getBoundingClientRect().left -
+        document.getElementById('requestColumnsButton').getBoundingClientRect().right
+      ),
+      dimOrder: [
+        xOf('#dimensionColumnsButton'),
+        xOf('#dimensionPrev'),
+        xOf('#dimensionNext'),
+        xOf('.dimension-panel .page-size-control'),
+        xOf('#groupCount'),
+      ],
+      reqCountText: document.getElementById('requestCount')?.textContent || '',
+      dimCountText: document.getElementById('groupCount')?.textContent || '',
+    };
+  });
+  const isAscending = (arr) => arr.every((v, i) => v !== null && (i === 0 || arr[i - 1] < v));
+  if (desktopToolbars.reqFilterLabels !== 0 || !desktopToolbars.reqSourceAria) {
+    throw new Error(`request filters must drop visible prefix labels while preserving aria-label: ${JSON.stringify(desktopToolbars)}`);
+  }
+  if (!isAscending(desktopToolbars.reqOrder) || desktopToolbars.reqGapBetweenColumnsAndPrev > 40) {
+    throw new Error(`desktop request toolbar order or spacing regression: ${JSON.stringify(desktopToolbars)}`);
+  }
+  if (!isAscending(desktopToolbars.dimOrder)) {
+    throw new Error(`desktop dimension toolbar order regression: ${JSON.stringify(desktopToolbars)}`);
+  }
+  if (!/^共 \d+ 条请求$/.test(desktopToolbars.reqCountText) || desktopToolbars.reqCountText.includes('价格簿')) {
+    throw new Error(`single-page request count must use concise total without price-book suffix: ${JSON.stringify(desktopToolbars.reqCountText)}`);
+  }
+  if (!desktopToolbars.dimCountText.startsWith('共 ') || desktopToolbars.dimCountText.includes('本页')) {
+    throw new Error(`single-page dimension count must use groups-only total format: ${JSON.stringify(desktopToolbars.dimCountText)}`);
+  }
+  // Multi-page transition: setting rows-per-page to 1 when total > 1 must reveal the start-end range prefix.
+  await page.locator('#requestPageSize').fill('1');
+  await page.locator('#requestPageSize').dispatchEvent('change');
+  await page.waitForFunction(() => (document.getElementById('requestCount')?.textContent || '').includes(' / 共 '), undefined, { timeout: 5000 });
+  const multiPageRequestCount = await page.locator('#requestCount').textContent();
+  if (!/^1–1 \/ 共 \d+ 条请求$/.test(multiPageRequestCount)) {
+    throw new Error(`multi-page request count must include start-end range prefix without price-book suffix: ${JSON.stringify(multiPageRequestCount)}`);
+  }
+  await page.locator('#requestPageSize').fill('100');
+  await page.locator('#requestPageSize').dispatchEvent('change');
+  await page.waitForFunction(() => !(document.getElementById('requestCount')?.textContent || '').includes(' / 共 '), undefined, { timeout: 5000 });
+
   // Switch to mobile viewport (390x844): verify mobile analysis legend fade, full-scale bars, tooltip,
-  // and mobile pricing card sheet with 74px top safe offset and single-row buttons.
+  // and mobile pricing card sheet with top safe offset and single-row buttons.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(150);
+
+  // Mobile request filters occupy one 3-column row and meta counts drop cleanly to the bottom line without overflow.
+  const mobileToolbars = await page.evaluate(() => {
+    const btnRect = (id) => document.getElementById(id).closest('.enhanced-select').querySelector('.enhanced-select-button').getBoundingClientRect();
+    const s = btnRect('requestSourceFilter'), m = btnRect('requestModelFilter'), r = btnRect('requestResultFilter');
+    const col = document.getElementById('requestColumnsButton').getBoundingClientRect();
+    const count = document.getElementById('requestCount').getBoundingClientRect();
+    const dCol = document.getElementById('dimensionColumnsButton').getBoundingClientRect();
+    const dCount = document.getElementById('groupCount').getBoundingClientRect();
+    return {
+      filtersSameRow: Math.abs(s.top - m.top) <= 2 && Math.abs(m.top - r.top) <= 2,
+      filtersOrdered: s.left < m.left && m.left < r.left && r.right <= 390,
+      controlsBelowFilters: col.top > s.bottom,
+      countBelowControls: count.top > col.bottom,
+      dimCountBelowControls: dCount.top > dCol.bottom,
+    };
+  });
+  if (!mobileToolbars.filtersSameRow || !mobileToolbars.filtersOrdered || !mobileToolbars.controlsBelowFilters || !mobileToolbars.countBelowControls || !mobileToolbars.dimCountBelowControls) {
+    throw new Error(`mobile table toolbar layout regression: ${JSON.stringify(mobileToolbars)}`);
+  }
 
   const mobileAnalysis = await page.evaluate(() => {
     const fade = document.querySelector('.series-key-fade');
@@ -469,16 +762,47 @@ try {
   await page.locator('#analysisHitLayer .bar-hit').first().focus();
   await page.waitForFunction(() => document.getElementById('tooltip').classList.contains('visible'));
 
+  // Verify dashboard info-tips (health, analysis, zoom, request table, dimension table, date range) stay visible and clamped on 390px viewports.
+  for (const id of ['healthInfoTip', 'analysisInfoTip', 'analysisZoomTip', 'requestTableInfoTip', 'dimensionTableInfoTip']) {
+    await page.locator('#' + id).scrollIntoViewIfNeeded();
+    await page.locator('#' + id).click();
+    await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+    const box = await page.evaluate(() => {
+      const b = document.querySelector('.info-tip-bubble');
+      const r = b ? b.getBoundingClientRect() : null;
+      return r ? { left: r.left, right: r.right, text: b.textContent } : null;
+    });
+    if (!box || box.left < 7 || box.right > 383 || !box.text.trim()) {
+      throw new Error(`390px info-tip ${id} out of bounds or empty: ${JSON.stringify(box)}`);
+    }
+    await page.keyboard.press('Escape');
+  }
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.locator('#rangeButton').click();
+  await page.waitForFunction(() => document.getElementById('dateRangePopover').classList.contains('is-open'));
+  await page.locator('#rangeEndInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  await page.keyboard.press('Escape');
+  await page.locator('#cancelDateRange').click();
+
+  const mobileShellBefore = await page.evaluate(() => {
+    const r = document.querySelector('.shell').getBoundingClientRect();
+    return { left: r.left, width: r.width };
+  });
   await page.locator('#pricingButton').click();
   await page.waitForFunction(() => document.getElementById('pricingDialog') && document.getElementById('pricingDialog').open);
   const mobilePricing = await page.evaluate(() => {
     const dlg = document.getElementById('pricingDialog').getBoundingClientRect();
+    const shell = document.querySelector('.shell').getBoundingClientRect();
     const tableScroll = document.querySelector('#pricingDialog .price-table-scroll');
     const syncBtn = document.getElementById('syncPrices').getBoundingClientRect();
     const addBtn = document.getElementById('addPriceEntry').getBoundingClientRect();
     const cards = Array.from(document.querySelectorAll('#priceCardList .price-card'));
     return {
       dialogTop: dlg.top,
+      shellLeft: shell.left,
+      shellWidth: shell.width,
+      searchFontSize: getComputedStyle(document.getElementById('priceSearch')).fontSize,
       tableVisible: tableScroll ? getComputedStyle(tableScroll).display !== 'none' : true,
       cardCount: cards.length,
       cardActionsPresent: cards.every((c) => c.querySelector('.price-edit-link') && c.querySelector('.restore-price') && c.querySelector('.remove-model-price')),
@@ -486,12 +810,126 @@ try {
       addRight: addBtn.right,
     };
   });
+  if (Math.abs(mobilePricing.shellLeft - mobileShellBefore.left) > 0.01 || Math.abs(mobilePricing.shellWidth - mobileShellBefore.width) > 0.01) {
+    throw new Error(`mobile pricing modal shifted shell layout: before=${JSON.stringify(mobileShellBefore)} open=${JSON.stringify(mobilePricing)}`);
+  }
+  if (mobilePricing.searchFontSize !== '16px') {
+    throw new Error(`mobile #priceSearch must use 16px font-size to prevent iOS zoom, got ${mobilePricing.searchFontSize}`);
+  }
   if (mobilePricing.dialogTop < 72 || mobilePricing.tableVisible || mobilePricing.cardCount < 1 || !mobilePricing.cardActionsPresent) {
     throw new Error(`mobile pricing card sheet regression: ${JSON.stringify(mobilePricing)}`);
   }
   if (!mobilePricing.buttonsSameRow || mobilePricing.addRight > 390) {
     throw new Error(`mobile pricing toolbar actions wrapped or overflowed: ${JSON.stringify(mobilePricing)}`);
   }
+
+  // Mobile pricing tags must collapse into a single horizontally scrollable row in exact order, hiding #missingPriceStatus when no prices are missing and #lastSyncSummaryStatus when last_sync is null.
+  const mobileTags = await page.evaluate(() => {
+    const strip = document.querySelector('#pricingDialog .pricing-tags');
+    const stripStyle = getComputedStyle(strip);
+    const ids = ['priceRevision', 'priceCoverageStatus', 'lastSyncStatus', 'lastSaveStatus'];
+    const rects = ids.map((id) => ({ id, rect: document.getElementById(id).getBoundingClientRect() }));
+    const missingEl = document.getElementById('missingPriceStatus');
+    const syncSummaryEl = document.getElementById('lastSyncSummaryStatus');
+    return {
+      overflowX: stripStyle.overflowX,
+      scrollWidth: strip.scrollWidth,
+      clientWidth: strip.clientWidth,
+      rects,
+      missingHidden: missingEl.hidden && getComputedStyle(missingEl).display === 'none',
+      syncSummaryHidden: syncSummaryEl.hidden && getComputedStyle(syncSummaryEl).display === 'none',
+    };
+  });
+  if (!mobileTags.missingHidden || !mobileTags.syncSummaryHidden) {
+    throw new Error(`#missingPriceStatus and #lastSyncSummaryStatus must be hidden when absent: ${JSON.stringify(mobileTags)}`);
+  }
+  const baseTop = mobileTags.rects[0].rect.top;
+  for (let i = 0; i < mobileTags.rects.length; i++) {
+    if (Math.abs(mobileTags.rects[i].rect.top - baseTop) > 2) {
+      throw new Error(`mobile pricing tags must stay on a single row: ${JSON.stringify(mobileTags.rects)}`);
+    }
+    if (i > 0 && mobileTags.rects[i].rect.left <= mobileTags.rects[i - 1].rect.left) {
+      throw new Error(`mobile pricing tags order mismatch: ${JSON.stringify(mobileTags.rects)}`);
+    }
+  }
+  if (mobileTags.overflowX !== 'auto' || mobileTags.scrollWidth <= mobileTags.clientWidth) {
+    throw new Error(`mobile pricing tags row must allow horizontal scrolling: ${JSON.stringify(mobileTags)}`);
+  }
+
+  // Verify mobile .price-card-btn.danger (enabled custom card & disabled reference card) and modal button.control.danger hover contrast across light, white, and dark themes.
+  const checkContrastInPage = async (selector, doHover) => {
+    if (doHover) {
+      await page.locator(selector).hover({ force: true });
+      await page.waitForTimeout(220);
+    }
+    return page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const s = getComputedStyle(el);
+      const canvas = document.createElement('canvas');
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx2d = canvas.getContext('2d', { willReadFrequently: true });
+      const parse = (str) => {
+        ctx2d.clearRect(0, 0, 1, 1);
+        ctx2d.fillStyle = '#000000';
+        ctx2d.fillStyle = String(str || '');
+        ctx2d.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = ctx2d.getImageData(0, 0, 1, 1).data;
+        return { r, g, b, a: a / 255 };
+      };
+      const comp = (fg, bg) => {
+        const a = fg.a + bg.a * (1 - fg.a);
+        return a === 0 ? { r: 0, g: 0, b: 0, a: 0 } : { r: (fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a, g: (fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a, b: (fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a, a };
+      };
+      const lum = ({ r, g, b }) => {
+        const f = (c) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+      };
+      const chain = [];
+      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) chain.push(getComputedStyle(cur).backgroundColor);
+      let effBg = { r: 255, g: 255, b: 255, a: 1 };
+      for (let i = chain.length - 1; i >= 0; i--) effBg = comp(parse(chain[i]), effBg);
+      const fg = parse(s.color);
+      const effFg = comp({ ...fg, a: fg.a * parseFloat(s.opacity) }, effBg);
+      const l1 = lum(effFg), l2 = lum(effBg);
+      return { color: s.color, bg: s.backgroundColor, ratio: +((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2) };
+    }, selector);
+  };
+  for (const theme of ['light', 'white', 'dark']) {
+    await page.evaluate((th) => {
+      if (th === 'light') document.documentElement.removeAttribute('data-theme');
+      else document.documentElement.setAttribute('data-theme', th);
+    }, theme);
+    await page.waitForTimeout(220);
+    const enabledCardDanger = await checkContrastInPage('#priceCardList .price-card[data-model="pricing-browser-model"] .remove-model-price', false);
+    const disabledCardPair = await page.evaluate(() => {
+      const card = document.querySelector('#priceCardList .price-card[data-model="anthropic/claude-ref"]');
+      if (!card) return null;
+      return {
+        restoreBg: getComputedStyle(card.querySelector('.restore-price')).backgroundColor,
+        removeBg: getComputedStyle(card.querySelector('.remove-model-price')).backgroundColor,
+      };
+    });
+    if (!enabledCardDanger || enabledCardDanger.ratio < 3.4) {
+      throw new Error(`mobile enabled .price-card-btn.danger low contrast in ${theme}: ${JSON.stringify(enabledCardDanger)}`);
+    }
+    if (!disabledCardPair || disabledCardPair.removeBg !== disabledCardPair.restoreBg) {
+      throw new Error(`mobile disabled .price-card-btn.danger must match neutral disabled background in ${theme}: ${JSON.stringify(disabledCardPair)}`);
+    }
+    // Open delete confirm dialog to verify button.control.danger contrast on normal & hover.
+    await page.locator('#priceCardList .price-card[data-model="pricing-browser-model"] .remove-model-price').click();
+    await page.waitForFunction(() => document.getElementById('priceConfirmDialog') && document.getElementById('priceConfirmDialog').open);
+    const confirmNorm = await checkContrastInPage('#priceConfirmOk', false);
+    const confirmHover = await checkContrastInPage('#priceConfirmOk', true);
+    await page.locator('#priceConfirmCancel').click();
+    await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
+    if (!confirmNorm || confirmNorm.ratio < 3.3 || !confirmHover || confirmHover.ratio < 4.0) {
+      throw new Error(`button.control.danger contrast regression in ${theme}: norm=${JSON.stringify(confirmNorm)} hover=${JSON.stringify(confirmHover)}`);
+    }
+  }
+  await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
+  await page.waitForTimeout(220);
 
   // Mobile tiered pricing fields in #priceEditDialog must scroll horizontally without expanding the dialog.
   await page.locator('#addPriceEntry').click();
@@ -501,19 +939,180 @@ try {
   const mobileTierScroll = await page.evaluate(() => {
     const dlg = document.getElementById('priceEditDialog');
     const fields = document.getElementById('priceEditTierFields');
+    const tierBox = document.getElementById('priceEditTiersEnabled');
+    const tierBoxRect = tierBox.getBoundingClientRect();
+    const tierBoxStyle = getComputedStyle(tierBox);
     return {
       dlgScrollW: dlg.scrollWidth,
       dlgClientW: dlg.clientWidth,
+      modelFontSize: getComputedStyle(document.getElementById('priceEditModel')).fontSize,
       overflowX: getComputedStyle(fields).overflowX,
       fieldsScrollW: fields.scrollWidth,
       fieldsClientW: fields.clientWidth,
+      tierBoxWidth: tierBoxRect.width,
+      tierBoxHeight: tierBoxRect.height,
+      tierBoxMarginLeft: tierBoxStyle.marginLeft,
     };
   });
+  if (Math.abs(mobileTierScroll.tierBoxWidth - 14) > 0.5 || Math.abs(mobileTierScroll.tierBoxHeight - 14) > 0.5 || mobileTierScroll.tierBoxMarginLeft !== '0px') {
+    throw new Error(`mobile #priceEditTiersEnabled checkbox must stay compact 14x14 with zero margin: ${JSON.stringify(mobileTierScroll)}`);
+  }
+  if (mobileTierScroll.modelFontSize !== '16px') {
+    throw new Error(`mobile #priceEditModel must use 16px font-size to prevent iOS zoom, got ${mobileTierScroll.modelFontSize}`);
+  }
   if (mobileTierScroll.dlgScrollW > mobileTierScroll.dlgClientW + 1 || mobileTierScroll.overflowX !== 'auto' || mobileTierScroll.fieldsScrollW <= mobileTierScroll.fieldsClientW) {
     throw new Error(`mobile tiered pricing fields must scroll horizontally inside #priceEditDialog: ${JSON.stringify(mobileTierScroll)}`);
   }
   await page.locator('#priceEditCancel').click();
   await page.waitForFunction(() => !document.getElementById('priceEditDialog').open);
+  await page.locator('#cancelPricing').click();
+  await page.waitForFunction(() => !document.getElementById('pricingDialog').open);
+  const mobileShellAfter = await page.evaluate(() => {
+    const r = document.querySelector('.shell').getBoundingClientRect();
+    return {
+      left: r.left,
+      width: r.width,
+      gapVar: document.documentElement.style.getPropertyValue('--modal-scrollbar-gap'),
+    };
+  });
+  if (Math.abs(mobileShellAfter.left - mobileShellBefore.left) > 0.01 || Math.abs(mobileShellAfter.width - mobileShellBefore.width) > 0.01 || mobileShellAfter.gapVar) {
+    throw new Error(`closing mobile pricing modal must restore shell layout without residual gap: ${JSON.stringify(mobileShellAfter)}`);
+  }
+
+  // Short-height wide viewport (mobile landscape 844x390): .dialog-body must scroll vertically so footer actions remain reachable,
+  // and re-opening #pricingDialog mid-close must cancel the pending close timer cleanly.
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.waitForTimeout(80);
+  await page.locator('#pricingButton').click();
+  await page.waitForFunction(() => document.getElementById('pricingDialog').open && document.getElementById('pricingDialog').classList.contains('is-open'));
+  const landscapeScroll = await page.evaluate(() => ({
+    bodyOverflowY: getComputedStyle(document.querySelector('#pricingDialog .dialog-body')).overflowY,
+    bodyRadius: getComputedStyle(document.querySelector('#pricingDialog .dialog-body')).borderRadius,
+    dialogTransform: getComputedStyle(document.getElementById('pricingDialog')).transform,
+  }));
+  if (landscapeScroll.bodyOverflowY !== 'auto' || landscapeScroll.bodyRadius !== '13px' || landscapeScroll.dialogTransform !== 'none') {
+    throw new Error(`short-height wide pricing dialog must scroll inside rounded .dialog-body with transform-free outer dialog: ${JSON.stringify(landscapeScroll)}`);
+  }
+  await page.evaluate(() => { document.getElementById('cancelPricing').click(); });
+  await page.waitForTimeout(20);
+  await page.evaluate(() => { document.getElementById('pricingButton').click(); });
+  await page.waitForTimeout(300);
+  const reopenDuringClose = await page.evaluate(() => {
+    const dlg = document.getElementById('pricingDialog');
+    return { open: dlg.open, isOpen: dlg.classList.contains('is-open'), isClosing: dlg.classList.contains('is-closing') };
+  });
+  if (!reopenDuringClose.open || !reopenDuringClose.isOpen || reopenDuringClose.isClosing) {
+    throw new Error(`re-opening #pricingDialog during closing animation must stay open cleanly: ${JSON.stringify(reopenDuringClose)}`);
+  }
+  await page.locator('#cancelPricing').click();
+  await page.waitForFunction(() => !document.getElementById('pricingDialog').open);
+
+  // Stale background GET /prices from fetchLatestPriceBook must not overwrite a newer price book loaded by reloadPricesAndCosts.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  let releaseStalePrices = null;
+  let staleHeld = null;
+  let staleFulfilled = null;
+  const staleHeldPromise = new Promise((resolve) => { staleHeld = resolve; });
+  const staleFulfilledPromise = new Promise((resolve) => { staleFulfilled = resolve; });
+  let holdFirstGet = true;
+  await page.route('**/prices', async (route) => {
+    if (route.request().method() === 'GET' && holdFirstGet) {
+      holdFirstGet = false;
+      staleHeld();
+      await new Promise((resolve) => { releaseStalePrices = resolve; });
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ prices: {}, revision: 2, sync_settings: { provider_priority: ['openai'], ignored_suffixes: ['-thinking'], mappings: [] }, last_sync: null }),
+        });
+      } finally {
+        staleFulfilled();
+      }
+      return;
+    }
+    await route.continue();
+  });
+  try {
+    await page.locator('#refreshButton').click();
+    await staleHeldPromise;
+    await page.locator('#pricingButton').click();
+    await page.waitForFunction(() => document.getElementById('pricingDialog').open && document.getElementById('pricingDialog').classList.contains('is-open'));
+    const savePutDone = page.waitForResponse((res) => new URL(res.url()).pathname === `${managementBase}/prices` && res.request().method() === 'PUT');
+    await page.locator('#saveSyncSettings').click();
+    await savePutDone;
+    await page.waitForFunction(() => !document.getElementById('saveSyncSettings').disabled, undefined, { timeout: 5000 });
+    const revAfterSave = await page.locator('#priceRevision').textContent();
+    releaseStalePrices();
+    await staleFulfilledPromise;
+    await page.waitForTimeout(250);
+    const revAfterStale = await page.locator('#priceRevision').textContent();
+    if (revAfterStale !== revAfterSave || /#2\b/.test(revAfterStale)) {
+      throw new Error(`stale GET /prices overwrote saved revision: afterSave=${revAfterSave} afterStale=${revAfterStale}`);
+    }
+    await page.locator('#cancelPricing').click();
+    await page.waitForFunction(() => !document.getElementById('pricingDialog').open);
+  } finally {
+    if (releaseStalePrices) {
+      releaseStalePrices();
+      await staleFulfilledPromise;
+    }
+    await page.unroute('**/prices');
+  }
+
+  // Editing an existing tiered model must prefill tier threshold inputs and save cleanly; background refreshes with an unchanged price book must preserve #priceList focus/DOM.
+  await page.locator('#pricingButton').click();
+  await page.waitForFunction(() => document.getElementById('pricingDialog').open && document.getElementById('pricingDialog').classList.contains('is-open'));
+  const unchangedPricesGet = page.waitForResponse((res) => new URL(res.url()).pathname === `${managementBase}/prices` && res.request().method() === 'GET');
+  await page.evaluate(() => {
+    const btn = document.querySelector('#priceList tr[data-model="未标记模型"] .price-edit-link');
+    if (!btn) throw new Error('missing tiered model edit button');
+    window.__focusedPriceBtn = btn;
+    btn.focus();
+  });
+  await page.evaluate(() => document.getElementById('refreshButton').click());
+  await unchangedPricesGet;
+  await page.waitForTimeout(120);
+  const keptFocus = await page.evaluate(() => document.activeElement === window.__focusedPriceBtn && window.__focusedPriceBtn.isConnected);
+  if (!keptFocus) {
+    throw new Error('unchanged background price book poll must not rebuild #priceList DOM or steal button focus');
+  }
+  await page.locator('#priceList tr[data-model="未标记模型"] .price-edit-link').click();
+  await page.waitForFunction(() => document.getElementById('priceEditDialog').open);
+  const prefilledThreshold = await page.locator('#priceEditTierRows .tier-threshold').first().inputValue();
+  if (prefilledThreshold !== '200000') {
+    throw new Error(`tiered price editor must prefill threshold=200000, got ${JSON.stringify(prefilledThreshold)}`);
+  }
+  const tierPutDone = page.waitForResponse((res) => new URL(res.url()).pathname === `${managementBase}/prices` && res.request().method() === 'PUT');
+  await page.locator('#priceEditSave').click();
+  await tierPutDone;
+  await page.waitForFunction(() => !document.getElementById('priceEditDialog').open);
+  const tierError = await page.locator('#priceEditError').textContent();
+  if (tierError) {
+    throw new Error(`saving tiered model with prefilled threshold should succeed cleanly, got error ${JSON.stringify(tierError)}`);
+  }
+  await page.locator('#cancelPricing').click();
+  await page.waitForFunction(() => !document.getElementById('pricingDialog').open);
+
+  // Malformed timestamp strings must render fallback placeholder without throwing RangeError from Intl.DateTimeFormat.
+  await page.route('**/stats/initial**', async (route) => {
+    const res = await route.fetch();
+    const json = await res.json();
+    json.last_used = 'not-a-timestamp';
+    await route.fulfill({ response: res, json });
+  });
+  try {
+    const badDateInitial = page.waitForResponse((res) => new URL(res.url()).pathname === `${managementBase}/stats/initial`);
+    await page.locator('#refreshButton').click();
+    await badDateInitial;
+    await page.waitForTimeout(100);
+    const statusWithBadDate = await page.locator('#status').textContent();
+    if (!statusWithBadDate.includes('最近调用：—')) {
+      throw new Error(`malformed last_used timestamp should fall back to placeholder cleanly, got ${JSON.stringify(statusWithBadDate)}`);
+    }
+  } finally {
+    await page.unroute('**/stats/initial**');
+  }
 
   if (pageErrors.length) {
     throw new Error(`page errors: ${pageErrors.join(' | ')}`);

@@ -76,6 +76,9 @@ func TestManagementRegistrationUsesDynamicPluginID(t *testing.T) {
 	if dashboard.Path != "/dashboard" || dashboard.Menu != "Tokens Statistic" {
 		t.Fatalf("unexpected dashboard resource: %+v", dashboard)
 	}
+	if strings.TrimSpace(dashboard.Description) == "" || strings.ContainsAny(dashboard.Description, `<>&'"`) || !strings.Contains(dashboard.Description, "成功率") {
+		t.Fatalf("unexpected dashboard resource description: %q", dashboard.Description)
+	}
 }
 
 func TestCompactStatsResourcesShapePagingAndMethods(t *testing.T) {

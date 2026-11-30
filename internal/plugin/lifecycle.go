@@ -18,7 +18,7 @@ import (
 
 // version is set at build time with:
 // -X github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin.version=<version>
-var version = "0.4.1"
+var version = "0.5.0"
 
 // maxSupportedRPCSchema is intentionally independent from the SDK's latest
 // schema. Future hosts may negotiate down to this verified contract without
@@ -263,12 +263,12 @@ func pluginRegistration(schemaVersion uint32) registration {
 			GitHubRepository: "https://github.com/Pet-Max/cpa-plugin-tokens-statistic",
 			Logo:             pluginLogo,
 			ConfigFields: []pluginapi.ConfigField{
-				{Name: "db", Type: pluginapi.ConfigFieldTypeString, Description: "bbolt 数据库文件的存放路径。留空时自动使用插件目录旁的数据目录（文件名 tokens-statistic.db）；若手动填写相对路径，则相对于 CLIProxyAPI 的工作目录解析。一般保持留空即可。"},
-				{Name: "retention", Type: pluginapi.ConfigFieldTypeInteger, Description: "分钟级统计与请求明细在数据库中的保留天数，超过保留期的数据会被自动清理；可选 1-3650 天，默认 365。"},
-				{Name: "health_warn", Type: pluginapi.ConfigFieldTypeInteger, Description: "服务健康面板的降级阈值：成功率低于该值标黄（降级）。取值 0-100，必须大于 health_crit，默认 95。"},
-				{Name: "health_crit", Type: pluginapi.ConfigFieldTypeInteger, Description: "服务健康面板的异常阈值：成功率低于该值标红（异常）。取值 0-100，必须小于 health_warn，默认 80。"},
-				{Name: "flush", Type: pluginapi.ConfigFieldTypeString, Description: "用量数据批量写入数据库的间隔，例如 5s，允许 1s-1h；等待期间攒满 100 条记录也会立即写入一批。留空表示每条用量记录到达后立即提交。"},
-				{Name: "secret", Type: pluginapi.ConfigFieldTypeString, Description: "用于加密 API Key 并计算其指纹的密钥。默认值 123456 仅建议在本地测试时使用；公开部署请设置至少 32 字节的自定义随机值，防止数据库文件泄露后 API Key 被还原。留空将完全禁用 API Key 追踪。修改此值会开启新的加密代数，历史记录仍会保留。"},
+				{Name: "db", Type: pluginapi.ConfigFieldTypeString, Description: "统计数据库文件路径，填写相对路径时按 CLIProxyAPI 工作目录解析。未指定时默认保存在与 plugins 同级的 data/tokens-statistic.db。"},
+				{Name: "retention", Type: pluginapi.ConfigFieldTypeInteger, Description: "分钟级统计与请求明细的保留天数，过期自动清理。支持 1-3650 天，默认 365。"},
+				{Name: "health_warn", Type: pluginapi.ConfigFieldTypeInteger, Description: "服务健康面板的降级阈值，成功率低于该值标黄。取值 0-100 且须大于 health_crit，默认 95。"},
+				{Name: "health_crit", Type: pluginapi.ConfigFieldTypeInteger, Description: "服务健康面板的异常阈值，成功率低于该值标红。取值 0-100 且须小于 health_warn，默认 80。"},
+				{Name: "flush", Type: pluginapi.ConfigFieldTypeString, Description: "批量写入数据库的间隔，支持 1s-1h，例如 5s，期间攒满 100 条也会提前写入。未指定时默认每条记录到达后立即提交。"},
+				{Name: "secret", Type: pluginapi.ConfigFieldTypeString, Description: "API Key 加密与索引密钥，公开部署须设为至少 32 字节随机值，更换后历史保留但旧密文不再解密。在面板留空会回退默认值，仅在 config.yaml 中显式设为空字符串时禁用追踪。默认 123456，仅限本地测试。"},
 			},
 		},
 		Capabilities: registrationCapabilities{UsagePlugin: true, ManagementAPI: true},

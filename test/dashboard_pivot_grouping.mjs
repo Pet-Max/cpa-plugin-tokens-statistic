@@ -20,8 +20,8 @@ const records = [
 ];
 
 // Mirrors the store's groupIdentity contract: model is always part of the
-// identity, listed fields participate, and an empty response_model normalizes
-// to the requested model so unreported records merge with same-name rows.
+// identity, listed fields participate, and unreported response_model values
+// remain empty so they surface as their own "—"-marked row.
 const receivedGroupBy = [];
 
 function groupRecords(groupBy) {
@@ -98,7 +98,7 @@ try {
   }
 
   // Default view: every dimension column visible, so rows split by the
-  // upstream model with unreported records normalized to their model.
+  // upstream model with unreported records kept separate as "—".
   let summary = await dimensionSummary();
   if (summary.rowCount !== 3 || summary.requests !== 6) {
     throw new Error(`default view = ${JSON.stringify(summary)}, want 3 rows conserving 6 requests`);
@@ -109,9 +109,9 @@ try {
   if (!receivedGroupBy[0].startsWith('model,') || !receivedGroupBy[0].includes('response_model')) {
     throw new Error(`first group_by = ${receivedGroupBy[0]}`);
   }
-  const subtitle = await page.locator('#tableSubtitle').textContent();
-  if (!subtitle.includes('3 rows')) {
-    throw new Error(`subtitle = ${JSON.stringify(subtitle)}, want the pivot status with 3 rows`);
+  const groupSummary = await page.locator('#groupCount').textContent();
+  if (groupSummary !== '3 groups') {
+    throw new Error(`groupCount = ${JSON.stringify(groupSummary)}, want "3 groups"`);
   }
 
   // Hiding the upstream-model column must merge version rows and keep the

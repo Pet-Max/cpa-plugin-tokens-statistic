@@ -499,14 +499,14 @@ try {
     if (!toastAnchoredToViewport) {
       throw new Error('save toast must be anchored to the viewport (offsetParent null), not to the dialog');
     }
-    if (await chip.textContent() !== '上次保存 2026/8/23 12:00:00') {
+    if (await chip.textContent() !== '上次保存 2026/08/23 12:00:00') {
       throw new Error(`saving must stamp the last-saved chip from the server response, got "${await chip.textContent()}"`);
     }
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForResponse((response) => new URL(response.url()).pathname === `${managementBase}/stats/initial`);
     await pricesLoaded();
     await openDialog();
-    if (await chip.textContent() !== '上次保存 2026/8/23 12:00:00') {
+    if (await chip.textContent() !== '上次保存 2026/08/23 12:00:00') {
       throw new Error(`last-saved chip must survive a reload (server truth), got "${await chip.textContent()}"`);
     }
   }
