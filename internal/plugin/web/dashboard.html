@@ -949,7 +949,8 @@ function initializeInfoTips(){
   window.addEventListener('keyup',function(event){if(event.key==='Escape')infoTipEscapeConsumed=false;},true);
   document.addEventListener('cancel',function(event){if(activeInfoTipBubble||infoTipEscapeConsumed){infoTipEscapeConsumed=false;event.preventDefault();event.stopImmediatePropagation();closeInfoTip();}},true);
   document.addEventListener('close',closeInfoTip,true);
-  window.addEventListener('scroll',function(event){if(!activeInfoTipBubble)return;if(event.target&&activeInfoTipBubble.contains(event.target))return;if(activeInfoTipReason==='focus'&&activeInfoTipTrigger)positionInfoTipBubble(activeInfoTipTrigger,activeInfoTipBubble);else closeInfoTip();},true);
+  // Keep focused and pinned bubbles anchored while scrolling (auto-closing once the trigger leaves its container/viewport), while dismissing hover previews immediately.
+  window.addEventListener('scroll',function(event){if(!activeInfoTipBubble)return;if(event.target&&activeInfoTipBubble.contains(event.target))return;if((activeInfoTipReason==='focus'||activeInfoTipReason==='pinned')&&activeInfoTipTrigger)positionInfoTipBubble(activeInfoTipTrigger,activeInfoTipBubble);else closeInfoTip();},true);
   window.addEventListener('resize',function(){if(activeInfoTipBubble&&activeInfoTipTrigger)positionInfoTipBubble(activeInfoTipTrigger,activeInfoTipBubble);});
   syncInfoTipsLocale();
 }

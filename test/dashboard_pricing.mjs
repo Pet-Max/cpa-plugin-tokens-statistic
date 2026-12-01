@@ -816,7 +816,16 @@ try {
   await page.waitForFunction(() => document.getElementById('dateRangePopover').classList.contains('is-open'));
   await page.locator('#rangeEndInfoTip').click();
   await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  // A deferred scroll event on #dateRangePopover after clicking #rangeEndInfoTip must keep the pinned bubble open while the trigger remains visible, so Escape closes only the bubble.
+  await page.evaluate(() => {
+    const pop = document.getElementById('dateRangePopover');
+    if (pop) pop.dispatchEvent(new Event('scroll'));
+  });
+  if ((await page.locator('.info-tip-bubble').count()) !== 1) {
+    throw new Error('pinned #rangeEndInfoTip bubble closed prematurely on in-bounds popover scroll');
+  }
   await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0 && !document.getElementById('dateRangePopover').hidden, undefined, { timeout: 2000 });
   await page.locator('#cancelDateRange').click();
 
   const mobileShellBefore = await page.evaluate(() => {

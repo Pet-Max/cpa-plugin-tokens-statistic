@@ -1622,6 +1622,7 @@ func TestDashboardInfoTipArchitectureContract(t *testing.T) {
 		`button.closest('dialog[open]')||document.body`,
 		`document.addEventListener('cancel',`,
 		`event.pointerType==='touch'`,
+		`(activeInfoTipReason==='focus'||activeInfoTipReason==='pinned')&&activeInfoTipTrigger`,
 		`id="healthInfoTip" data-info-tip-key="health.subtitle" data-info-tip-label-key="health.title"`,
 		`id="analysisInfoTip" data-info-tip-key="analysis.subtitle" data-info-tip-label-key="analysis.title"`,
 		`id="analysisZoomTip"`,
