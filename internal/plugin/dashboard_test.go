@@ -450,9 +450,22 @@ func TestDashboardAnalysisZoomContract(t *testing.T) {
 		"document.getElementById('analysisWrap').addEventListener('wheel',function(event){if(lastAnalysis.length<2)return;",
 		"zoomTrend(lastAnalysis,analysisZoom,factor,ratio,function(){});scheduleAnalysisRender();",
 		"function scheduleAnalysisRender(){if(analysisWheelFrame)return;analysisWheelFrame=requestAnimationFrame(function(){analysisWheelFrame=0;renderAnalysis();});}",
+		"if(data.length){ctx.strokeStyle=border;ctx.lineWidth=1;for(var grid=0;grid<=4;grid++){",
 	} {
 		if !strings.Contains(html, required) {
 			t.Fatalf("dashboard missing analysis zoom contract %q", required)
+		}
+	}
+	renderStart := strings.Index(html, "function renderAnalysis(precomputed){")
+	if renderStart < 0 {
+		t.Fatal("dashboard missing renderAnalysis definition")
+	}
+	renderBody := html[renderStart:]
+	emptyIdx := strings.Index(renderBody, "if(!series.length){")
+	for _, marker := range []string{"class:'chart-grid'", "class:'axis'", "class:'analysis-percent-axis'", "class:'analysis-latency-axis'"} {
+		markerIdx := strings.Index(renderBody, marker)
+		if emptyIdx < 0 || markerIdx < 0 || emptyIdx > markerIdx {
+			t.Fatalf("renderAnalysis must return empty state before drawing %q (emptyIdx=%d, markerIdx=%d)", marker, emptyIdx, markerIdx)
 		}
 	}
 	for _, forbidden := range []string{"barZoomStart", "barZoomSize", "tokenTrendZoom", "costTrendZoom"} {
@@ -1327,12 +1340,14 @@ func TestDashboardApiKeyTrackingThreeState(t *testing.T) {
 			t.Fatalf("renderAPIKeyFilter must implement the unknown/enabled/disabled three-state contract: missing %q", required)
 		}
 	}
-	// The filter caret must be the CSS-drawn chevron shared with the enhanced
-	// selects (7px box, 1.5px currentColor strokes, flip-on-open) — never a font
-	// glyph, which renders thin, misaligned, and platform-dependent.
+	// The API Key filter button must match enhanced-select baseline sizing
+	// (min-width 160px, max-width min(420px, 100%), min-height 38px) and use the
+	// shared CSS-drawn chevron (content-box 7px + 1.5px currentColor strokes,
+	// matching ::after pseudo-element sizing, flip-on-open) rather than a font glyph.
 	for _, required := range []string{
-		".apikey-filter-button{position:relative;display:inline-flex;align-items:center;gap:6px;min-width:220px;max-width:420px;min-height:34px;padding:6px 26px 6px 9px;",
-		".apikey-filter-caret{position:absolute;right:11px;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg);transition:transform 160ms cubic-bezier(.2,.8,.2,1)}",
+		".apikey-filter-button{position:relative;display:inline-flex;align-items:center;gap:6px;min-width:160px;max-width:min(420px,100%);min-height:38px;padding:8px 30px 8px 11px;",
+		"@media(max-width:560px){.apikey-filter{width:100%;min-width:0;align-items:stretch;flex-direction:column}.apikey-filter-button{width:100%;min-width:0;max-width:none}}",
+		".apikey-filter-caret{position:absolute;right:11px;box-sizing:content-box;width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg);transition:transform 160ms cubic-bezier(.2,.8,.2,1)}",
 		".apikey-filter-button[aria-expanded='true'] .apikey-filter-caret{transform:translateY(2px) rotate(225deg)}",
 		`<span class="apikey-filter-caret" aria-hidden="true"></span>`,
 	} {
@@ -1613,11 +1628,15 @@ func TestDashboardInfoTipArchitectureContract(t *testing.T) {
 		`id="requestTableInfoTip"`,
 		`id="dimensionTableInfoTip" data-info-tip-key="table.dimensions.subtitle" data-info-tip-label-key="table.dimensions.title"`,
 		`id="rangeEndInfoTip"`,
-		`id="pricingLockInfoTip"`,
+		`id="pricingLockInfoTip" data-info-tip-key="pricing.lockSummaryTip" data-info-tip-label-key="pricing.title" data-info-tip-placement="bottom"`,
 		`id="modelSourceInfoTip"`,
 		`id="providerPriorityInfoTip"`,
 		`id="ignoredSuffixesInfoTip"`,
 		`id="syncMappingsInfoTip"`,
+		// Layout regression contracts for subgrid health rows, read-only count boxes, and Russian pricing min-width.
+		`.health-body{display:grid;grid-template-columns:max-content minmax(0,1fr) minmax(44px,max-content);`,
+		`.page-count-value{display:inline-flex;align-items:center;min-width:66px;min-height:30px;padding:5px 7px;border:1px solid var(--border-color);border-radius:7px;background:var(--bg-primary);color:var(--text-primary);font-size:11px;font-variant-numeric:tabular-nums;line-height:1.2;user-select:text;cursor:default;`,
+		`:lang(ru) .price-table{min-width:1020px}`,
 		`button,select,input,textarea{font:inherit}`,
 		`button.control.danger{border-color:var(--warning-color);background:var(--warning-color);color:#fff}`,
 		`button.control.danger:hover:not(:disabled){border-color:color-mix(in srgb,var(--warning-color) 86%,#000);background:color-mix(in srgb,var(--warning-color) 86%,#000);color:#fff}`,
@@ -1656,6 +1675,14 @@ func TestDashboardInfoTipArchitectureContract(t *testing.T) {
 		`pricing.syncSummary`,
 		`renderHealthScope`,
 		`data-info-tip-parts`,
+		`export-caret`,
+		`.model-filter{`,
+		`.source-filter{`,
+		`.price-table th.num-col{`,
+		`pagination.count`,
+		`pagination.countRange`,
+		`model.groups`,
+		`model.groupsRange`,
 	} {
 		if strings.Contains(html, forbidden) {
 			t.Fatalf("dashboard should not contain removed pattern %q", forbidden)
@@ -1792,10 +1819,6 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		"chart.noRequests",
 		"table.cacheHitRate",
 		"table.dimensions.subtitle",
-		"pagination.count",
-		"pagination.countRange",
-		"model.groups",
-		"model.groupsRange",
 		"sourceFilter.label",
 		"sourceFilter.all",
 		"range.quickRanges",
@@ -1830,6 +1853,9 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		"requestColumns.title",
 		"requestColumns.showAll",
 		"pagination.rowsPerPage",
+		"pagination.totalRequests",
+		"model.totalGroups",
+		"pagination.rangeValue",
 		"sort.ascending",
 		"sort.descending",
 		"model.untitled",

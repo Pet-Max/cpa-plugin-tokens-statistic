@@ -500,6 +500,49 @@ try {
     throw new Error('#healthPanel did not remain hidden after reload');
   }
 
+  // Empty analysis chart (no calls) must omit grid lines and bottom/right axes on both desktop and mobile even with latency + percent series enabled.
+  currentPoints = [];
+  await page.locator('.series-key-button[data-series="latency"]').click();
+  await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/initial`),
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+    page.locator('#refreshButton').click(),
+  ]);
+  await page.waitForFunction(() => Boolean(document.querySelector('#analysisPlot .chart-empty-title')), undefined, { timeout: 5000 });
+  for (const vp of [{ name: 'desktop', width: 1280, height: 800 }, { name: 'mobile', width: 390, height: 844 }]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.waitForFunction((maxW) => {
+      const svg = document.getElementById('analysisChart');
+      return svg && svg.viewBox.baseVal.width > 0 && svg.viewBox.baseVal.width <= maxW;
+    }, vp.width, { timeout: 5000 });
+    const emptyChart = await page.evaluate(() => {
+      const plot = document.getElementById('analysisPlot');
+      const hitLayer = document.getElementById('analysisHitLayer');
+      return {
+        grid: plot.querySelectorAll('.chart-grid').length,
+        axis: plot.querySelectorAll('.axis').length,
+        percentAxis: plot.querySelectorAll('.analysis-percent-axis').length,
+        latencyAxis: plot.querySelectorAll('.analysis-latency-axis').length,
+        clipPath: plot.querySelectorAll('clipPath').length,
+        circles: plot.querySelectorAll('circle').length,
+        emptyTexts: Array.from(plot.querySelectorAll('.chart-empty')).map((n) => n.textContent),
+        hits: hitLayer ? hitLayer.children.length : -1,
+      };
+    });
+    if (
+      emptyChart.grid !== 0 ||
+      emptyChart.axis !== 0 ||
+      emptyChart.percentAxis !== 0 ||
+      emptyChart.latencyAxis !== 0 ||
+      emptyChart.clipPath !== 0 ||
+      emptyChart.circles !== 1 ||
+      emptyChart.emptyTexts.length !== 2 ||
+      emptyChart.hits !== 0
+    ) {
+      throw new Error(`empty analysis chart on ${vp.name} rendered stray axes/grid or wrong empty state: ${JSON.stringify(emptyChart)}`);
+    }
+  }
+
   if (pageErrors.length) {
     throw pageErrors[0];
   }

@@ -144,8 +144,8 @@ try {
   }
 
   // The filter caret is the CSS-drawn chevron shared with the enhanced selects:
-  // 7px box at rest, flipped upward (rotate 225deg => negative cos) while the
-  // menu is open.
+  // content-box 7px chevron with 1.5px strokes at rest, flipped upward
+  // (rotate 225deg => negative cos) while the menu is open.
   await page.locator('#apiKeyFilterButton').click();
   await page.waitForFunction(() => document.getElementById('apiKeyFilterButton').getAttribute('aria-expanded') === 'true', null, { timeout: 5000 });
   // The caret flips via a 160ms transform transition, so wait for the settled
@@ -154,10 +154,11 @@ try {
   await page.waitForFunction(() => document.querySelector('.apikey-filter-caret') && getComputedStyle(document.querySelector('.apikey-filter-caret')).transform.includes('-0.7071'), null, { timeout: 5000 });
   const caret = await page.evaluate(() => {
     const node = document.querySelector('.apikey-filter-caret');
-    return { width: getComputedStyle(node).width, transform: getComputedStyle(node).transform };
+    const style = getComputedStyle(node);
+    return { boxSizing: style.boxSizing, width: style.width, transform: style.transform };
   });
-  if (caret.width !== '7px' || !caret.transform.includes('-0.7071')) {
-    throw new Error(`open-menu caret must be the 7px CSS chevron flipped upward, got ${JSON.stringify(caret)}`);
+  if (caret.boxSizing !== 'content-box' || caret.width !== '7px' || !caret.transform.includes('-0.7071')) {
+    throw new Error(`open-menu caret must be the content-box 7px CSS chevron flipped upward, got ${JSON.stringify(caret)}`);
   }
   await page.locator('#apiKeyFilterButton').click();
   await page.waitForFunction(() => document.getElementById('apiKeyFilterButton').getAttribute('aria-expanded') === 'false', null, { timeout: 5000 });

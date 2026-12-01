@@ -148,14 +148,15 @@ export function defaultFixtures({ model = 'browser-test-model' } = {}) {
 //   apiKeyInfoDelayMs   Delays /api-key-info to reproduce late tracking state.
 //   capture             Optional object; the helper pushes parsed bodies into
 //                       capture.putPrices / capture.postSync / capture.postPreferences.
-//   rawHandler           Optional (request, response, url) => bool; runs before
+//   rawHandler          Optional (request, response, url) => bool; runs before
 //                       the standard endpoints and returns true when handled —
 //                       for binary or destructive-operation endpoints (backup,
 //                       restore, reset). Combine with the returned
 //                       updateFixtures(patch) to swap served data mid-scenario.
-//   liveBook            PUT /prices mutates the served price book (revision +1),
-//                       POST /prices/sync bumps the revision again.
-// Returns { url, resourceBase, managementBase, close, lastAuthHeader }.
+// PUT /prices and POST /prices/sync mutate the served in-memory price book
+// (bumping revision by +1).
+// Returns { ready, resourceBase, managementBase, close, lastAuthHeader,
+// resetLastAuthHeader, exchangeRateRequested, updateFixtures }.
 export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defaultFixtures(), denyKeys = [], apiKeyInfoDelayMs = 0, capture = null, rawHandler = null }) {
   const fx = { ...defaultFixtures(), ...fixtures };
   const resourceBase = `/v0/resource/plugins/${pluginId}`;
@@ -329,9 +330,9 @@ export async function authenticate(page, { managementBase, key, waitFor = ['stat
 }
 
 // Installs the in-page export capture (blob + suggested filename pairs) into a
-// browser context and returns a reader. Chrome blocks silent multi-file
-// downloads in headless mode, so observing the blob/anchor pair is the stable
-// seam for export assertions.
+// browser context and returns a reader. Headless browsers block silent
+// multi-file downloads, so observing the blob/anchor pair is the stable seam
+// for export assertions.
 export function installExportCapture(context) {
   void context.addInitScript(() => {
     window.__exports = [];

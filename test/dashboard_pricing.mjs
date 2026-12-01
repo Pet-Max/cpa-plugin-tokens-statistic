@@ -106,7 +106,7 @@ try {
 
   await authenticate(page, { managementBase: host.managementBase, key: GOOD_KEY });
 
-  // Main status line must show Range -> Last call (with HH:mm:ss) -> Last refreshed without price coverage/book noise, and info-tip icons must not use help cursor.
+  // Main status line must show Range -> Last call (with HH:mm:ss) -> Last refreshed without duplicate price-coverage or price-book fields, and info-tip icons must not use help cursor.
   const mainStatusAndTips = await page.evaluate(() => {
     const statusText = document.getElementById('status')?.textContent || '';
     const cursors = Array.from(document.querySelectorAll('.info-tip')).map((el) => ({ id: el.id, cursor: getComputedStyle(el).cursor }));
@@ -499,20 +499,31 @@ try {
   await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && !document.querySelector('#priceList tr[data-model="openai/gpt-added"]'), undefined, { timeout: 5000 });
 
   // Info-tips inside modal <dialog> must mount inside the dialog (Top Layer), keep the modal open when dismissed via Escape, and close on tab switch.
+  // #pricingLockInfoTip explicitly opens below the trigger to stay clear of host top floating controls, and the desktop pricing table fits all 8 columns without horizontal overflow while keeping overflow-x:auto.
   await page.locator('#pricingLockInfoTip').click();
   await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
   const dialogTipState = await page.evaluate(() => {
     const bubble = document.querySelector('.info-tip-bubble');
+    const trigger = document.getElementById('pricingLockInfoTip');
     const dlg = document.getElementById('pricingDialog');
+    const tableScroll = document.querySelector('#pricingDialog .price-table-scroll');
     const rect = bubble ? bubble.getBoundingClientRect() : null;
+    const tRect = trigger ? trigger.getBoundingClientRect() : null;
     return {
       insideDialog: Boolean(bubble && dlg && dlg.contains(bubble)),
       withinViewport: Boolean(rect && rect.left >= 7 && rect.right <= window.innerWidth - 7),
+      placement: bubble ? bubble.dataset.placement : '',
+      belowTrigger: Boolean(rect && tRect && rect.top >= tRect.bottom),
       textLen: bubble ? bubble.textContent.trim().length : 0,
+      tableOverflowX: tableScroll ? getComputedStyle(tableScroll).overflowX : '',
+      tableScrollOverflow: tableScroll ? (tableScroll.scrollWidth - tableScroll.clientWidth) : -1,
     };
   });
-  if (!dialogTipState.insideDialog || !dialogTipState.withinViewport || dialogTipState.textLen < 10) {
-    throw new Error(`dialog info-tip must mount inside Top Layer and clamp to viewport: ${JSON.stringify(dialogTipState)}`);
+  if (!dialogTipState.insideDialog || !dialogTipState.withinViewport || dialogTipState.placement !== 'bottom' || !dialogTipState.belowTrigger || dialogTipState.textLen < 10) {
+    throw new Error(`dialog #pricingLockInfoTip must mount inside Top Layer below trigger and clamp to viewport: ${JSON.stringify(dialogTipState)}`);
+  }
+  if (dialogTipState.tableOverflowX !== 'auto' || dialogTipState.tableScrollOverflow > 1) {
+    throw new Error(`desktop pricing table must fit all 8 columns without horizontal overflow while keeping overflow-x:auto: ${JSON.stringify(dialogTipState)}`);
   }
   await page.keyboard.press('Escape');
   await page.waitForTimeout(80);
@@ -630,7 +641,7 @@ try {
   }
   await page.locator('.series-key-button[data-series="totalTokens"]').click();
 
-  // Verify desktop request & model table toolbar order (no center gap, filter labels removed, concise single-page / ranged multi-page counts).
+  // Verify desktop table toolbars (order, spacing, label + read-only count boxes), export button without trailing caret, unified top-filter heights, and aligned service-health rows.
   const desktopToolbars = await page.evaluate(() => {
     const xOf = (sel) => {
       const el = document.querySelector(sel);
@@ -662,8 +673,22 @@ try {
         xOf('.dimension-panel .page-size-control'),
         xOf('#groupCount'),
       ],
-      reqCountText: document.getElementById('requestCount')?.textContent || '',
-      dimCountText: document.getElementById('groupCount')?.textContent || '',
+      reqCountLabel: document.querySelector('#requestCount .page-count-label')?.textContent || '',
+      reqCountValue: document.getElementById('requestCountValue')?.textContent || '',
+      dimCountLabel: document.querySelector('#groupCount .page-count-label')?.textContent || '',
+      dimCountValue: document.getElementById('groupCountValue')?.textContent || '',
+      reqPageSizeH: Math.round(document.getElementById('requestPageSize').getBoundingClientRect().height),
+      reqCountBoxH: Math.round(document.getElementById('requestCountValue').getBoundingClientRect().height),
+      exportHasCaret: Boolean(document.querySelector('#exportButton .export-caret')),
+      rangeH: Math.round(document.getElementById('rangeButton').getBoundingClientRect().height),
+      sourceH: Math.round(document.getElementById('sourceFilter').closest('.enhanced-select').getBoundingClientRect().height),
+      modelH: Math.round(document.getElementById('modelFilter').closest('.enhanced-select').getBoundingClientRect().height),
+      apiKeyH: Math.round(document.getElementById('apiKeyFilterButton').getBoundingClientRect().height),
+      healthAligned: (() => {
+        const track = document.querySelector('#healthPanel .health-track-wrap').getBoundingClientRect();
+        const dots = document.querySelector('#healthRows .health-dots').getBoundingClientRect();
+        return Math.abs(track.left - dots.left) <= 0.5 && Math.abs(track.right - dots.right) <= 0.5;
+      })(),
     };
   });
   const isAscending = (arr) => arr.every((v, i) => v !== null && (i === 0 || arr[i - 1] < v));
@@ -676,23 +701,32 @@ try {
   if (!isAscending(desktopToolbars.dimOrder)) {
     throw new Error(`desktop dimension toolbar order regression: ${JSON.stringify(desktopToolbars)}`);
   }
-  if (!/^共 \d+ 条请求$/.test(desktopToolbars.reqCountText) || desktopToolbars.reqCountText.includes('价格簿')) {
-    throw new Error(`single-page request count must use concise total without price-book suffix: ${JSON.stringify(desktopToolbars.reqCountText)}`);
+  if (desktopToolbars.reqCountLabel !== '请求总数' || !/^\d+$/.test(desktopToolbars.reqCountValue) || Math.abs(desktopToolbars.reqPageSizeH - desktopToolbars.reqCountBoxH) > 1) {
+    throw new Error(`single-page request count must render label + read-only box matching page-size height: ${JSON.stringify(desktopToolbars)}`);
   }
-  if (!desktopToolbars.dimCountText.startsWith('共 ') || desktopToolbars.dimCountText.includes('本页')) {
-    throw new Error(`single-page dimension count must use groups-only total format: ${JSON.stringify(desktopToolbars.dimCountText)}`);
+  if (desktopToolbars.dimCountLabel !== '分组总数' || !/^\d+$/.test(desktopToolbars.dimCountValue)) {
+    throw new Error(`single-page dimension count must render label + read-only box: ${JSON.stringify(desktopToolbars)}`);
   }
-  // Multi-page transition: setting rows-per-page to 1 when total > 1 must reveal the start-end range prefix.
+  if (desktopToolbars.exportHasCaret) {
+    throw new Error('export button must not render trailing caret icon');
+  }
+  if (Math.abs(desktopToolbars.apiKeyH - desktopToolbars.rangeH) > 1 || Math.abs(desktopToolbars.apiKeyH - desktopToolbars.sourceH) > 1 || Math.abs(desktopToolbars.apiKeyH - desktopToolbars.modelH) > 1) {
+    throw new Error(`top filters must share unified height: ${JSON.stringify(desktopToolbars)}`);
+  }
+  if (!desktopToolbars.healthAligned) {
+    throw new Error('desktop service health rows must share aligned track/dots left and right edges');
+  }
+  // Multi-page transition: setting rows-per-page to 1 when total > 1 must render the start-end / total range inside the same read-only box.
   await page.locator('#requestPageSize').fill('1');
   await page.locator('#requestPageSize').dispatchEvent('change');
-  await page.waitForFunction(() => (document.getElementById('requestCount')?.textContent || '').includes(' / 共 '), undefined, { timeout: 5000 });
-  const multiPageRequestCount = await page.locator('#requestCount').textContent();
-  if (!/^1–1 \/ 共 \d+ 条请求$/.test(multiPageRequestCount)) {
-    throw new Error(`multi-page request count must include start-end range prefix without price-book suffix: ${JSON.stringify(multiPageRequestCount)}`);
+  await page.waitForFunction(() => (document.getElementById('requestCountValue')?.textContent || '').includes(' / '), undefined, { timeout: 5000 });
+  const multiPageRequestCount = await page.locator('#requestCountValue').textContent();
+  if (!/^1–1 \/ \d+$/.test(multiPageRequestCount)) {
+    throw new Error(`multi-page request count must render start–end / total inside read-only box: ${JSON.stringify(multiPageRequestCount)}`);
   }
   await page.locator('#requestPageSize').fill('100');
   await page.locator('#requestPageSize').dispatchEvent('change');
-  await page.waitForFunction(() => !(document.getElementById('requestCount')?.textContent || '').includes(' / 共 '), undefined, { timeout: 5000 });
+  await page.waitForFunction(() => !(document.getElementById('requestCountValue')?.textContent || '').includes(' / '), undefined, { timeout: 5000 });
 
   // Switch to mobile viewport (390x844): verify mobile analysis legend fade, full-scale bars, tooltip,
   // and mobile pricing card sheet with top safe offset and single-row buttons.
@@ -814,7 +848,7 @@ try {
     throw new Error(`mobile pricing modal shifted shell layout: before=${JSON.stringify(mobileShellBefore)} open=${JSON.stringify(mobilePricing)}`);
   }
   if (mobilePricing.searchFontSize !== '16px') {
-    throw new Error(`mobile #priceSearch must use 16px font-size to prevent iOS zoom, got ${mobilePricing.searchFontSize}`);
+    throw new Error(`mobile #priceSearch must use 16px font-size to prevent mobile auto-zoom, got ${mobilePricing.searchFontSize}`);
   }
   if (mobilePricing.dialogTop < 72 || mobilePricing.tableVisible || mobilePricing.cardCount < 1 || !mobilePricing.cardActionsPresent) {
     throw new Error(`mobile pricing card sheet regression: ${JSON.stringify(mobilePricing)}`);
@@ -822,6 +856,34 @@ try {
   if (!mobilePricing.buttonsSameRow || mobilePricing.addRight > 390) {
     throw new Error(`mobile pricing toolbar actions wrapped or overflowed: ${JSON.stringify(mobilePricing)}`);
   }
+  // Verify mobile service-health rows keep aligned track and dot-grid edges via subgrid.
+  const mobileHealthAligned = await page.evaluate(() => {
+    const track = document.querySelector('#healthPanel .health-track-wrap').getBoundingClientRect();
+    const dots = document.querySelector('#healthRows .health-dots').getBoundingClientRect();
+    return Math.abs(track.left - dots.left) <= 0.5 && Math.abs(track.right - dots.right) <= 0.5;
+  });
+  if (!mobileHealthAligned) {
+    throw new Error('mobile service health rows must align track and dots edges');
+  }
+  // Verify #pricingLockInfoTip opens below its trigger on mobile so it stays clear of top host floating controls.
+  await page.locator('#pricingLockInfoTip').click();
+  await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
+  const mobileLockTip = await page.evaluate(() => {
+    const dlg = document.getElementById('pricingDialog').getBoundingClientRect();
+    const trigger = document.getElementById('pricingLockInfoTip').getBoundingClientRect();
+    const bubble = document.querySelector('.info-tip-bubble');
+    const bRect = bubble.getBoundingClientRect();
+    return {
+      placement: bubble.dataset.placement,
+      belowTrigger: bRect.top >= trigger.bottom,
+      belowDialogTop: bRect.top >= dlg.top,
+    };
+  });
+  if (mobileLockTip.placement !== 'bottom' || !mobileLockTip.belowTrigger || !mobileLockTip.belowDialogTop) {
+    throw new Error(`mobile #pricingLockInfoTip must open below trigger and stay clear of top offset: ${JSON.stringify(mobileLockTip)}`);
+  }
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 2000 });
 
   // Mobile pricing tags must collapse into a single nowrap scrollable row in exact order, hiding #missingPriceStatus when no prices are missing and #lastSyncSummaryStatus when last_sync is null.
   const readMobileTags = () => page.evaluate(() => {
@@ -988,7 +1050,7 @@ try {
     throw new Error(`mobile #priceEditTiersEnabled checkbox must stay compact 14x14 with zero margin: ${JSON.stringify(mobileTierScroll)}`);
   }
   if (mobileTierScroll.modelFontSize !== '16px') {
-    throw new Error(`mobile #priceEditModel must use 16px font-size to prevent iOS zoom, got ${mobileTierScroll.modelFontSize}`);
+    throw new Error(`mobile #priceEditModel must use 16px font-size to prevent mobile auto-zoom, got ${mobileTierScroll.modelFontSize}`);
   }
   if (mobileTierScroll.dlgScrollW > mobileTierScroll.dlgClientW + 1 || mobileTierScroll.overflowX !== 'auto' || mobileTierScroll.fieldsScrollW <= mobileTierScroll.fieldsClientW) {
     throw new Error(`mobile tiered pricing fields must scroll horizontally inside #priceEditDialog: ${JSON.stringify(mobileTierScroll)}`);

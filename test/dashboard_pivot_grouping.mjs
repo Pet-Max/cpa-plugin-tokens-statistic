@@ -109,9 +109,12 @@ try {
   if (!receivedGroupBy[0].startsWith('model,') || !receivedGroupBy[0].includes('response_model')) {
     throw new Error(`first group_by = ${receivedGroupBy[0]}`);
   }
-  const groupSummary = await page.locator('#groupCount').textContent();
-  if (groupSummary !== '3 groups') {
-    throw new Error(`groupCount = ${JSON.stringify(groupSummary)}, want "3 groups"`);
+  const groupSummary = await page.evaluate(() => ({
+    label: document.querySelector('#groupCount .page-count-label')?.textContent || '',
+    value: document.getElementById('groupCountValue')?.textContent || '',
+  }));
+  if (groupSummary.label !== 'Total groups' || groupSummary.value !== '3') {
+    throw new Error(`groupCount = ${JSON.stringify(groupSummary)}, want label "Total groups" and value "3"`);
   }
 
   // Hiding the upstream-model column must merge version rows and keep the

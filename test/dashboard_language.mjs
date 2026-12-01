@@ -161,8 +161,8 @@ try {
       throw new Error(`[${spec.code}] backup key placeholder = ${JSON.stringify(dialogStrings.backupPlaceholder)}, want ${JSON.stringify(catalog['gate.placeholder'])}`);
     }
 
-    // Tier pricing rows must use localized aria labels instead of the old
-    // "… Context Tier threshold" hardcode (allowed only for en's new wording).
+    // Tier pricing rows must resolve aria labels from the active locale catalog
+    // rather than hardcoded English templates.
     await page.click('#pricingButton');
     await page.waitForFunction(() => document.getElementById('pricingDialog')?.open);
     await page.click('#addPriceEntry');

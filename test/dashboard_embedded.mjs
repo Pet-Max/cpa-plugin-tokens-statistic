@@ -188,7 +188,8 @@ try {
       filterValue: document.getElementById('apiKeyFilterValue')?.textContent,
       filterTitle: document.getElementById('apiKeyFilterButton')?.getAttribute('title'),
       headers: Array.from(document.querySelectorAll('#dimensionHeaders th')).map((node) => node.textContent),
-      groupCount: document.getElementById('groupCount')?.textContent,
+      groupCountLabel: document.querySelector('#groupCount .page-count-label')?.textContent,
+      groupCountValue: document.getElementById('groupCountValue')?.textContent,
       costTitle: document.getElementById('costCurrencyButton')?.getAttribute('title'),
       costAria: document.getElementById('costCurrencyButton')?.getAttribute('aria-label'),
       status: document.getElementById('status')?.textContent,
@@ -199,9 +200,9 @@ try {
     if (!snapshot.headers.includes(catalog['table.model'])) {
       throw new Error(`[${code}] dimension headers ${JSON.stringify(snapshot.headers)} must include ${JSON.stringify(catalog['table.model'])}`);
     }
-    const wantGroupCount = catalog['model.groups'].replace('{count}', '1');
-    if (snapshot.groupCount !== wantGroupCount) {
-      throw new Error(`[${code}] group count = ${JSON.stringify(snapshot.groupCount)}, want ${JSON.stringify(wantGroupCount)}`);
+    const wantGroupLabel = catalog['model.totalGroups'];
+    if (snapshot.groupCountLabel !== wantGroupLabel || snapshot.groupCountValue !== '1') {
+      throw new Error(`[${code}] group count = ${JSON.stringify({ label: snapshot.groupCountLabel, value: snapshot.groupCountValue })}, want label ${JSON.stringify(wantGroupLabel)} and value "1"`);
     }
     const wantCostTitle = catalog['currency.switch'].replace('{value}', '￥');
     if (snapshot.costTitle !== wantCostTitle) {

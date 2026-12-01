@@ -4,6 +4,10 @@ dist/
 *.dylib
 *.so
 /*.h
+/*.a
+/*.lib
+/*.def
+/*.pdb
 *.exe
 /abi-smoke
 /abi-smoke.exe
@@ -16,6 +20,7 @@ dist/
 *.db.bak
 *.db-wal
 *.db-shm
+*.db-journal
 *.bolt
 /data/
 
@@ -34,6 +39,7 @@ vendor/
 node_modules/
 npm-debug.log*
 yarn-error.log*
+pnpm-debug.log*
 
 # IDE / editors
 .idea/
@@ -70,8 +76,13 @@ test-shots/
 !.env.example
 *.pem
 *.key
+*.crt
+*.p12
+*.pfx
 /config.yaml
+/config.yml
 config.local.yaml
+config.local.yml
 
 # Logs
 *.log

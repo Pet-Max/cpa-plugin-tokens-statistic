@@ -117,18 +117,33 @@ try {
   if (mobileErrors.length > 0) {
     throw new Error(`mobile page errors: ${mobileErrors.join('\n')}`);
   }
-  for (const width of [574, 700, 820, 900, 1000, 1060]) {
+  // Sweep tablet/desktop and stacked phone boundaries: API Key button stays compact
+  // above 560px (matching source/model baseline width) and expands full-width at <=560px.
+  for (const width of [560, 574, 700, 720, 820, 900, 1000, 1060]) {
     await mobilePage.setViewportSize({ width, height: 800 });
     await mobilePage.waitForTimeout(100);
     const sweep = await mobilePage.evaluate(() => {
       const rect = document.getElementById('apiKeyFilterButton').getBoundingClientRect();
-      return { innerWidth: window.innerWidth, buttonRight: rect.right, scrollWidth: document.documentElement.scrollWidth };
+      const rangeRect = document.getElementById('rangeButton').getBoundingClientRect();
+      return {
+        innerWidth: window.innerWidth,
+        buttonWidth: rect.width,
+        rangeWidth: rangeRect.width,
+        buttonRight: rect.right,
+        scrollWidth: document.documentElement.scrollWidth,
+      };
     });
     if (sweep.buttonRight > sweep.innerWidth + 1) {
       throw new Error(`API Key filter button escapes the viewport at ${width}px: ${JSON.stringify(sweep)}`);
     }
     if (sweep.scrollWidth > sweep.innerWidth + 1) {
       throw new Error(`dashboard scrolls horizontally at ${width}px: ${JSON.stringify(sweep)}`);
+    }
+    if (width <= 560 && Math.abs(sweep.buttonWidth - sweep.rangeWidth) > 1) {
+      throw new Error(`API Key filter button must fill stacked row width at ${width}px: ${JSON.stringify(sweep)}`);
+    }
+    if (width > 560 && sweep.buttonWidth > 220) {
+      throw new Error(`default API Key filter button must stay compact above 560px (got ${sweep.buttonWidth}px at ${width}px): ${JSON.stringify(sweep)}`);
     }
   }
   await mobileContext.close();
