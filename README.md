@@ -11,7 +11,7 @@
   <a href="https://github.com/Pet-Max/cpa-plugin-tokens-statistic/releases/latest"><img alt="Platform" src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey"></a>
 </p>
 
-<p align="center">如果这个插件对你有帮助，欢迎点个 ⭐ Star，这是对我最好的鼓励。</p>
+<p align="center">如果这个插件对你有帮助，欢迎点个 ⭐ Star，这是对我最好的认可与鼓励。</p>
 
 <p align="center">
   <a href="https://github.com/Pet-Max/cpa-plugin-tokens-statistic/stargazers">
