@@ -10,14 +10,12 @@ permissions:
 
 jobs:
   latest-cli-proxy-api:
-    name: Latest CLIProxyAPI ${{ matrix.sdk-major }} SDK and ABI
+    name: Real CLIProxyAPI ${{ matrix.sdk-major }} host ABI
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         sdk-major: [v7, v8]
-    env:
-      UPSTREAM_MODULE: github.com/router-for-me/CLIProxyAPI/${{ matrix.sdk-major }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,55 +24,22 @@ jobs:
         with:
           go-version: "1.26"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-
-      - name: Install browser-test dependencies
-        run: npm ci
-
-      - name: Resolve and inspect latest SDK
-        id: upstream
-        shell: bash
-        run: |
-          set -euo pipefail
-          latest=$(go list -m -json "${UPSTREAM_MODULE}@latest" | jq -r .Version)
-          info=$(go mod download -json "${UPSTREAM_MODULE}@${latest}")
-          module_dir=$(printf '%s' "$info" | jq -r .Dir)
-
-          grep -Eq 'ABIVersion[[:space:]]+uint32[[:space:]]*=[[:space:]]*1' \
-            "$module_dir/sdk/pluginabi/types.go"
-          grep -Fq 'if resp.SchemaVersion > pluginabi.SchemaVersion {' \
-            "$module_dir/internal/pluginhost/rpc_client.go"
-
-          echo "version=$latest" >> "$GITHUB_OUTPUT"
-          echo "Verified native ABI 1 and lower-schema plugin negotiation in $latest"
-
-      - name: Test against latest SDK
-        shell: bash
-        env:
-          REQUIRE_BROWSER_TESTS: "1"
-          CHROME_PATH: /usr/bin/google-chrome
-          UPSTREAM_VERSION: ${{ steps.upstream.outputs.version }}
-        run: |
-          set -euo pipefail
-          baseline_module=github.com/router-for-me/CLIProxyAPI/v7
-          if [[ "$UPSTREAM_MODULE" != "$baseline_module" ]]; then
-            # Rewrite only the disposable CI checkout; major versions use distinct import paths.
-            git ls-files -z '*.go' | xargs -0 sed -i "s|${baseline_module}/|${UPSTREAM_MODULE}/|g"
-            go mod edit -droprequire="$baseline_module"
-          fi
-          go mod edit -require="${UPSTREAM_MODULE}@${UPSTREAM_VERSION}"
-          go mod tidy
-          go test -count=1 ./...
-
-      - name: Build and run future-schema ABI smoke test
+      - name: Build unmodified baseline plugin artifact
         shell: bash
         run: |
           set -euo pipefail
           CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -buildvcs=false \
             -o tokens-statistic.so .
+
+      - name: Run future-schema C ABI smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
           cc -O2 -Wall -Wextra -o abi-smoke scripts/abi-smoke.c -ldl
           ./abi-smoke ./tokens-statistic.so
+
+      - name: Verify plugin against latest CLIProxyAPI ${{ matrix.sdk-major }} host
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/verify-host-abi.sh "${{ matrix.sdk-major }}" "$PWD/tokens-statistic.so"

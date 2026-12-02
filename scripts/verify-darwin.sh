@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Verify a macOS c-shared plugin artifact: Mach-O layout, exported symbols,
+# and a runtime ABI smoke test checking default database path resolution.
+#
+# Usage: bash scripts/verify-darwin.sh <plugin-library> <arm64|amd64>
+# Set SKIP_GO_TESTS=1 to skip gofmt, go vet, and go test (for example in
+# release builds after CI quality checks have already passed).
+
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ARTIFACT=${1:-"$ROOT_DIR/tokens-statistic.dylib"}
 TARGET_ARCH=${2:-}
@@ -29,13 +36,19 @@ done
 HOST_ARCH=$(go env GOHOSTARCH)
 
 cd "$ROOT_DIR"
-if [[ -n "$(gofmt -l -- *.go)" ]]; then
-  printf 'Go source is not formatted.\n' >&2
-  gofmt -l -- *.go >&2
-  exit 1
+if [[ "${SKIP_GO_TESTS:-0}" != "1" ]]; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l --)
+  else
+    unformatted=$(gofmt -l .)
+  fi
+  if [[ -n "$unformatted" ]]; then
+    printf 'Go source is not formatted.\n%s\n' "$unformatted" >&2
+    exit 1
+  fi
+  go vet ./...
+  go test ./...
 fi
-go vet ./...
-go test ./...
 
 EXPECTED_FILE_ARCH=$([[ "$TARGET_ARCH" == "amd64" ]] && printf 'x86_64' || printf 'arm64')
 file "$ARTIFACT" | grep -Eq "Mach-O 64-bit dynamically linked shared library ${EXPECTED_FILE_ARCH}"

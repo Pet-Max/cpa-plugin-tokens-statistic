@@ -6,9 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/errs"
+	"math"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+)
+
+var (
+	minRequestUnixNanoTime = time.Unix(0, math.MinInt64).UTC()
+	maxRequestUnixNanoTime = time.Unix(0, math.MaxInt64).UTC()
 )
 
 func (s *Store) QueryRequests(rangeName string, offset, limit int, model string) (RequestPage, error) {
@@ -62,13 +68,14 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 		Limit:             limit,
 		Items:             make([]RequestDetail, 0, limit),
 	}
+	unfiltered := model == "" && resultFilter == "" && filter == (Filter{})
 	err := a.db.View(func(tx *bolt.Tx) error {
 		requests := tx.Bucket(requestsBucket)
 		if requests == nil {
 			return errors.New("requests bucket is missing")
 		}
 		cursor := requests.Cursor()
-		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
+		for key, value := seekRequestEnd(cursor, queryRange.End); key != nil; key, value = cursor.Prev() {
 			if len(key) != 16 || value == nil {
 				continue
 			}
@@ -79,15 +86,26 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 			if !queryRange.Start.IsZero() && requestedAt.Before(queryRange.Start) {
 				break
 			}
+			if unfiltered {
+				// JSON syntax and key lengths are verified on open/restore, so
+				// unfiltered queries only need to decode items within the page.
+				page.Total++
+				if page.Total <= offset || len(page.Items) >= limit {
+					continue
+				}
+				var item RequestDetail
+				if err := json.Unmarshal(value, &item); err != nil {
+					return fmt.Errorf("decode request detail: %w", err)
+				}
+				item.Dimensions = SanitizeDimensionsSource(item.Dimensions)
+				page.Items = append(page.Items, finalizeRequestDetail(item, resolver))
+				continue
+			}
 			var item RequestDetail
 			if err := json.Unmarshal(value, &item); err != nil {
 				return fmt.Errorf("decode request detail: %w", err)
 			}
 			item.Dimensions = SanitizeDimensionsSource(item.Dimensions)
-			// Stored records do not retain whether TotalTokens was explicit. Use
-			// the conservative unknown-provider path here; known protocol
-			// semantics still correct historical separate-reasoning records.
-			item.TPS = requestTPS(item, false)
 			if model != "" && !ModelFilterMatches(model, item.Model) {
 				continue
 			}
@@ -101,9 +119,7 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 			if page.Total <= offset || len(page.Items) >= limit {
 				continue
 			}
-			cost := estimateRequestCostWithResolver(item, resolver)
-			item.EstimatedCost = &cost
-			page.Items = append(page.Items, item)
+			page.Items = append(page.Items, finalizeRequestDetail(item, resolver))
 		}
 		return nil
 	})
@@ -113,6 +129,52 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 	return page, nil
 }
 
+func finalizeRequestDetail(item RequestDetail, resolver modelPriceResolver) RequestDetail {
+	// Stored records do not retain whether TotalTokens was explicit. Use
+	// the conservative unknown-provider path here; known protocol
+	// semantics still correct historical separate-reasoning records.
+	item.TPS = requestTPS(item, false)
+	cost := estimateRequestCostWithResolver(item, resolver)
+	item.EstimatedCost = &cost
+	return item
+}
+
+// seekRequestStart positions cursor at the oldest entry at or after start,
+// falling back safely when start is zero or outside int64 UnixNano bounds.
+func seekRequestStart(cursor *bolt.Cursor, start time.Time) ([]byte, []byte) {
+	if start.IsZero() {
+		return cursor.First()
+	}
+	startUTC := start.UTC()
+	if !startUTC.After(minRequestUnixNanoTime) {
+		return cursor.First()
+	}
+	if startUTC.After(maxRequestUnixNanoTime) {
+		return nil, nil
+	}
+	return cursor.Seek(encodeRequestKey(startUTC.UnixNano(), 0))
+}
+
+// seekRequestEnd positions cursor at the newest entry strictly before end,
+// falling back safely when end is zero or outside int64 UnixNano bounds.
+func seekRequestEnd(cursor *bolt.Cursor, end time.Time) ([]byte, []byte) {
+	if end.IsZero() {
+		return cursor.Last()
+	}
+	endUTC := end.UTC()
+	if !endUTC.Before(maxRequestUnixNanoTime) {
+		return cursor.Last()
+	}
+	if !endUTC.After(minRequestUnixNanoTime) {
+		return nil, nil
+	}
+	key, _ := cursor.Seek(encodeRequestKey(endUTC.UnixNano(), 0))
+	if key == nil {
+		return cursor.Last()
+	}
+	return cursor.Prev()
+}
+
 func encodeRequestKey(unixNano int64, sequence uint64) []byte {
 	result := make([]byte, 16)
 	copy(result[:8], encodeInt64(unixNano))
@@ -120,18 +182,36 @@ func encodeRequestKey(unixNano int64, sequence uint64) []byte {
 	return result
 }
 
-func pruneRequestsBucket(requests *bolt.Bucket, cutoffUnixNano int64) error {
+// pruneRequestsBucket deletes request entries older than cutoffUnixNano. When
+// collectDeletedRefs is true, it decodes only API key fields from deleted
+// entries to return affected refs (using fallbackGeneration for pre-v8 records).
+func pruneRequestsBucket(requests *bolt.Bucket, cutoffUnixNano int64, collectDeletedRefs bool, fallbackGeneration uint64) (int, map[string]struct{}, error) {
+	deleted := 0
+	var deletedRefs map[string]struct{}
 	cursor := requests.Cursor()
-	for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+	for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
 		if len(key) != 16 {
 			continue
 		}
 		if decodeInt64(key[:8]) >= cutoffUnixNano {
 			break
 		}
-		if err := cursor.Delete(); err != nil {
-			return err
+		if collectDeletedRefs && value != nil {
+			var fields requestAPIKeyFields
+			if err := json.Unmarshal(value, &fields); err != nil {
+				return deleted, nil, fmt.Errorf("decode request while pruning API key state: %w", err)
+			}
+			if ref := prunedAPIKeyRef(fields.APIKeyGeneration, fields.APIKeyHash, fallbackGeneration); ref != "" {
+				if deletedRefs == nil {
+					deletedRefs = make(map[string]struct{})
+				}
+				deletedRefs[ref] = struct{}{}
+			}
 		}
+		if err := cursor.Delete(); err != nil {
+			return deleted, nil, err
+		}
+		deleted++
 	}
-	return nil
+	return deleted, deletedRefs, nil
 }

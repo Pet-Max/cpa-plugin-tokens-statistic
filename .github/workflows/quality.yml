@@ -3,7 +3,21 @@ name: Quality
 on:
   push:
     branches: ["**"]
+    paths-ignore:
+      - "README.md"
+      - "README_EN.md"
+      - "CHANGELOG.md"
+      - "preview.md"
+      - "LICENSE"
+      - "images/**"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "README_EN.md"
+      - "CHANGELOG.md"
+      - "preview.md"
+      - "LICENSE"
+      - "images/**"
   workflow_dispatch:
 
 permissions:
@@ -14,8 +28,106 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  validate:
-    name: Go, race, and browser validation
+  go:
+    name: Go, race, and storage checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(git ls-files -z '*.go')
+          unformatted=$(gofmt -l -- "${files[@]}")
+          if [[ -n "$unformatted" ]]; then
+            printf 'Unformatted Go files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Storage format parity check
+        run: node scripts/verify-storage-format.mjs
+
+      - name: Go unit and race tests
+        run: go test -race -count=1 -skip 'InBrowser$' ./...
+
+  changes:
+    name: Detect browser test scope
+    runs-on: ubuntu-latest
+    outputs:
+      browser: ${{ steps.filter.outputs.browser }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether frontend or browser tests changed
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          browser_pattern='^internal/plugin/web/|^internal/plugin/dashboard\.go$|^internal/plugin/logo\.go$|^internal/plugin/.*_browser_test\.go$|^test/|^package(-lock)?\.json$|^go\.(mod|sum)$|^\.github/workflows/quality\.yml$'
+
+          # Manual runs always execute the full browser regression suite.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "browser=true" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch: running browser regression tests."
+            exit 0
+          fi
+
+          base_ref=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_ref="$PR_BASE_SHA"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            base_ref="$PUSH_BEFORE_SHA"
+          fi
+
+          # Fail-safe: run browser tests when the base commit cannot be resolved
+          # (for example, first push of a new branch or a force push).
+          if [[ -z "$base_ref" || "$base_ref" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${base_ref}^{commit}" 2>/dev/null; then
+            echo "browser=true" >> "$GITHUB_OUTPUT"
+            echo "Base commit unavailable ($base_ref): running browser regression tests as fail-safe."
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            changed=$(git diff --name-only "${base_ref}...HEAD")
+          else
+            changed=$(git diff --name-only "$base_ref" HEAD)
+          fi
+          if printf '%s\n' "$changed" | grep -Eq "$browser_pattern"; then
+            echo "browser=true" >> "$GITHUB_OUTPUT"
+            echo "Frontend or browser-test files changed: running browser regression tests."
+          else
+            echo "browser=false" >> "$GITHUB_OUTPUT"
+            echo "No frontend or browser-test files changed: skipping browser regression tests."
+          fi
+
+  browser:
+    name: Browser regression tests
+    needs: changes
+    if: needs.changes.outputs.browser == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,34 +147,8 @@ jobs:
       - name: Install browser-test dependencies
         run: npm ci
 
-      - name: Check Go formatting
-        shell: bash
-        run: |
-          set -euo pipefail
-          mapfile -d '' files < <(git ls-files -z '*.go')
-          unformatted=$(gofmt -l -- "${files[@]}")
-          if [[ -n "$unformatted" ]]; then
-            printf 'Unformatted Go files:\n%s\n' "$unformatted"
-            exit 1
-          fi
-
-      - name: Test
-        run: go test -count=1 ./...
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Build
-        run: go build ./...
-
-      - name: Storage format parity check
-        run: node scripts/verify-storage-format.mjs
-
-      - name: Race test
-        run: go test -race -count=1 ./...
-
       - name: Browser regression test
         env:
           REQUIRE_BROWSER_TESTS: "1"
           CHROME_PATH: /usr/bin/google-chrome
-        run: go test -count=1 ./...
+        run: go test -count=1 -run 'InBrowser$' ./internal/plugin

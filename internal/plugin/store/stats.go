@@ -79,7 +79,7 @@ func (a *storeActor) queryExactStats(queryRange Range, filter Filter, spec Group
 			return errors.New("requests bucket is missing")
 		}
 		cursor := requests.Cursor()
-		for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
+		for key, value := seekRequestEnd(cursor, queryRange.End); key != nil; key, value = cursor.Prev() {
 			if len(key) != 16 || value == nil {
 				continue
 			}

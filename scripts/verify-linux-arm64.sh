@@ -6,6 +6,8 @@ set -euo pipefail
 # qemu. Mirrors scripts/verify-darwin.sh.
 #
 # Usage: bash scripts/verify-linux-arm64.sh <tokens-statistic-v<version>.so>
+# Set SKIP_GO_TESTS=1 to skip gofmt, go vet, and go test (for example in
+# release builds after CI quality checks have already passed).
 # The artifact may be passed as a bare name, a relative or an absolute path;
 # it is resolved to an absolute path below because dlopen treats slash-less
 # names as library sonames and never searches the current directory.
@@ -22,7 +24,7 @@ fi
 
 # The smoke binary dlopen()s this path inside qemu; a slash-less name is
 # looked up as a soname (LD_LIBRARY_PATH, ld.so.cache, /lib, /usr/lib) and
-# never in the current directory, while file/readelf/nm above open it as a
+# never in the current directory, while file/readelf/nm below open it as a
 # plain file. Resolve to an absolute path so dlopen always succeeds.
 ARTIFACT=$(readlink -f -- "$ARTIFACT")
 
@@ -35,14 +37,20 @@ done
 
 cd "$ROOT_DIR"
 
-if [[ -n "$(gofmt -l -- *.go)" ]]; then
-  printf 'Go source is not formatted.\n' >&2
-  gofmt -l -- *.go >&2
-  exit 1
-fi
+if [[ "${SKIP_GO_TESTS:-0}" != "1" ]]; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l --)
+  else
+    unformatted=$(gofmt -l .)
+  fi
+  if [[ -n "$unformatted" ]]; then
+    printf 'Go source is not formatted.\n%s\n' "$unformatted" >&2
+    exit 1
+  fi
 
-go vet ./...
-go test ./...
+  go vet ./...
+  go test ./...
+fi
 
 file "$ARTIFACT" | grep -Eq 'ELF 64-bit.*(ARM aarch64|AArch64)'
 readelf -h "$ARTIFACT" | grep -Eq 'Class:[[:space:]]+ELF64'

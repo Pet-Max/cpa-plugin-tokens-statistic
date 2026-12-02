@@ -12,11 +12,7 @@ import (
 
 func migrateAPIKeyCryptoSchema(meta, hours, requests *bolt.Bucket, version uint64, now time.Time) error {
 	if version >= 8 {
-		generations, err := loadAPIKeyGenerations(meta)
-		if err != nil {
-			return err
-		}
-		return validateAPIKeyGenerationReferences(hours, requests, generations)
+		return nil
 	}
 	hasData, err := databaseHasAPIKeyData(hours, requests)
 	if err != nil {
@@ -66,9 +62,6 @@ func migrateAPIKeyCryptoSchema(meta, hours, requests *bolt.Bucket, version uint6
 		return err
 	}
 	next := legacyGeneration + 1
-	if next == 1 {
-		next = 1
-	}
 	if err := meta.Put(apiKeyNextGenerationKey, encodeUint64(next)); err != nil {
 		return err
 	}
@@ -78,7 +71,9 @@ func migrateAPIKeyCryptoSchema(meta, hours, requests *bolt.Bucket, version uint6
 	if err := meta.Delete(apiKeyHashVersionKey); err != nil {
 		return err
 	}
-	return validateAPIKeyGenerationReferences(hours, requests, generations)
+	// Reference integrity is verified in the subsequent loadActorStateFromTx
+	// pass within the same initialize transaction.
+	return nil
 }
 
 func migrateLegacyAPIKeyRecords(hours, requests *bolt.Bucket, generation uint64) error {
@@ -164,47 +159,26 @@ func migrateLegacyAPIKeyRecords(hours, requests *bolt.Bucket, generation uint64)
 	})
 }
 
-func validateAPIKeyGenerationReferences(hours, requests *bolt.Bucket, generations map[uint64]apikey.APIKeyCryptoGeneration) error {
-	validate := func(dimensions Dimensions) error {
-		if dimensions.APIKeyHash == "" {
-			if dimensions.APIKeyGeneration != 0 || dimensions.APIKey != "" {
-				return errors.New("API key generation or ciphertext exists without fingerprint")
-			}
-			return nil
-		}
-		if !apikey.ValidHash(dimensions.APIKeyHash) || dimensions.APIKeyGeneration == 0 {
-			return errors.New("API key fingerprint has no valid crypto generation")
-		}
-		if _, ok := generations[dimensions.APIKeyGeneration]; !ok {
-			return fmt.Errorf("API key references unknown crypto generation %d", dimensions.APIKeyGeneration)
+type requestAPIKeyFields struct {
+	APIKey           string `json:"api_key"`
+	APIKeyHash       string `json:"api_key_hash"`
+	APIKeyGeneration uint64 `json:"api_key_generation"`
+}
+
+func validateAPIKeyReferenceFields(apiKey, apiKeyHash string, apiKeyGeneration uint64, generations map[uint64]apikey.APIKeyCryptoGeneration) error {
+	if apiKeyHash == "" {
+		if apiKeyGeneration != 0 || apiKey != "" {
+			return errors.New("API key generation or ciphertext exists without fingerprint")
 		}
 		return nil
 	}
-	if err := hours.ForEach(func(hourKey, value []byte) error {
-		if value != nil {
-			return nil
-		}
-		hour := hours.Bucket(hourKey)
-		return hour.ForEach(func(key, value []byte) error {
-			var dimensions Dimensions
-			if err := json.Unmarshal(key, &dimensions); err != nil {
-				return fmt.Errorf("decode dimensions while validating API key generation: %w", err)
-			}
-			return validate(dimensions)
-		})
-	}); err != nil {
-		return err
+	if !apikey.ValidHash(apiKeyHash) || apiKeyGeneration == 0 {
+		return errors.New("API key fingerprint has no valid crypto generation")
 	}
-	return requests.ForEach(func(_, value []byte) error {
-		if value == nil {
-			return errors.New("request bucket contains nested bucket")
-		}
-		var request RequestDetail
-		if err := json.Unmarshal(value, &request); err != nil {
-			return fmt.Errorf("decode request while validating API key generation: %w", err)
-		}
-		return validate(request.Dimensions)
-	})
+	if _, ok := generations[apiKeyGeneration]; !ok {
+		return fmt.Errorf("API key references unknown crypto generation %d", apiKeyGeneration)
+	}
+	return nil
 }
 
 func migrateUsageSources(hours, requests *bolt.Bucket, version uint64) error {

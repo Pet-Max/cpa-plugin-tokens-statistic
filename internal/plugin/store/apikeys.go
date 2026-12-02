@@ -336,50 +336,49 @@ func (a *storeActor) setAPIKeyLabel(ref, label string) error {
 	return nil
 }
 
-func retainedAPIKeyState(hours, requests *bolt.Bucket) (map[string]struct{}, map[string]string, error) {
-	hashes := make(map[string]struct{})
-	ciphertexts := make(map[string]string)
-	if err := hours.ForEach(func(hourKey, value []byte) error {
-		if value != nil {
-			return nil
-		}
-		hour := hours.Bucket(hourKey)
-		if hour == nil {
-			return nil
-		}
-		return hour.ForEach(func(key, value []byte) error {
-			if value == nil {
-				return nil
-			}
-			var dimensions Dimensions
-			if err := json.Unmarshal(key, &dimensions); err != nil {
-				return fmt.Errorf("decode dimensions while pruning API key state: %w", err)
-			}
-			if ref := apikey.Ref(dimensions.APIKeyGeneration, dimensions.APIKeyHash); ref != "" {
-				hashes[ref] = struct{}{}
-			}
-			return nil
-		})
-	}); err != nil {
-		return nil, nil, err
+// reconcilePrunedAPIKeyRefs scans surviving requests newest-first to check
+// whether any API key refs affected by retention pruning still have surviving
+// request records or ciphertexts, stopping as soon as every queried ref is resolved.
+func reconcilePrunedAPIKeyRefs(requests *bolt.Bucket, needRequestRef, needCiphertext map[string]struct{}) (map[string]struct{}, map[string]string, error) {
+	foundRefs := make(map[string]struct{}, len(needRequestRef))
+	foundCiphertexts := make(map[string]string, len(needCiphertext))
+	if len(needRequestRef) == 0 && len(needCiphertext) == 0 {
+		return foundRefs, foundCiphertexts, nil
 	}
-	if err := requests.ForEach(func(_, value []byte) error {
+	remainingRefs := make(map[string]struct{}, len(needRequestRef))
+	for ref := range needRequestRef {
+		remainingRefs[ref] = struct{}{}
+	}
+	remainingCiphertexts := make(map[string]struct{}, len(needCiphertext))
+	for ref := range needCiphertext {
+		remainingCiphertexts[ref] = struct{}{}
+	}
+	cursor := requests.Cursor()
+	for key, value := cursor.Last(); key != nil; key, value = cursor.Prev() {
 		if value == nil {
-			return errors.New("request bucket contains nested bucket")
+			return nil, nil, errors.New("request bucket contains nested bucket")
 		}
-		var request RequestDetail
+		var request requestAPIKeyFields
 		if err := json.Unmarshal(value, &request); err != nil {
-			return fmt.Errorf("decode request while pruning API key state: %w", err)
+			return nil, nil, fmt.Errorf("decode request while pruning API key state: %w", err)
 		}
-		if ref := apikey.Ref(request.APIKeyGeneration, request.APIKeyHash); ref != "" {
-			hashes[ref] = struct{}{}
-			if request.APIKey != "" {
-				ciphertexts[ref] = request.APIKey
+		ref := apikey.Ref(request.APIKeyGeneration, request.APIKeyHash)
+		if ref == "" {
+			continue
+		}
+		if _, wanted := remainingRefs[ref]; wanted {
+			foundRefs[ref] = struct{}{}
+			delete(remainingRefs, ref)
+		}
+		if request.APIKey != "" {
+			if _, wanted := remainingCiphertexts[ref]; wanted {
+				foundCiphertexts[ref] = request.APIKey
+				delete(remainingCiphertexts, ref)
 			}
 		}
-		return nil
-	}); err != nil {
-		return nil, nil, err
+		if len(remainingRefs) == 0 && len(remainingCiphertexts) == 0 {
+			break
+		}
 	}
-	return hashes, ciphertexts, nil
+	return foundRefs, foundCiphertexts, nil
 }

@@ -275,11 +275,7 @@ func (s *Store) scanCosts(snapshot costQuerySnapshot) (CostResponse, error) {
 			return errors.New("requests bucket is missing")
 		}
 		cursor := requests.Cursor()
-		key, value := cursor.First()
-		if !snapshot.Start.IsZero() {
-			key, value = cursor.Seek(encodeRequestKey(snapshot.Start.UnixNano(), 0))
-		}
-		for ; key != nil; key, value = cursor.Next() {
+		for key, value := seekRequestStart(cursor, snapshot.Start); key != nil; key, value = cursor.Next() {
 			if len(key) != 16 || value == nil {
 				continue
 			}

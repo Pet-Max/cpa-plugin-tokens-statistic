@@ -130,10 +130,6 @@ func recoverInterruptedRestore(dataPath string) error {
 }
 
 func ValidateRestoreDatabase(path string) error {
-	return validateRestoreDatabaseWithCrypto(path, apikey.CryptoContext{})
-}
-
-func validateRestoreDatabaseWithCrypto(path string, crypto apikey.CryptoContext) error {
 	db, err := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: storeOpenProbeTimeout})
 	if err != nil {
 		return fmt.Errorf("open staged restore database: %w", err)
@@ -162,9 +158,6 @@ func validateRestoreDatabaseWithCrypto(path string, crypto apikey.CryptoContext)
 		}
 		generations, err := loadAPIKeyGenerations(meta)
 		if err != nil {
-			return err
-		}
-		if err := validateAPIKeyGenerationReferences(hours, requests, generations); err != nil {
 			return err
 		}
 		if raw := meta.Get(sinceKey); len(raw) != 0 && len(raw) != 8 {
@@ -212,25 +205,49 @@ func validateRestoreDatabaseWithCrypto(path string, crypto apikey.CryptoContext)
 				return fmt.Errorf("validate dashboard preferences: %w", err)
 			}
 		}
+		var labels map[string]string
 		if raw := meta.Get(apiKeyLabelsKey); len(raw) > 0 {
-			var labels map[string]string
 			if err := json.Unmarshal(raw, &labels); err != nil {
 				return fmt.Errorf("decode API key labels: %w", err)
 			}
 			if err := validateAPIKeyLabels(labels); err != nil {
 				return fmt.Errorf("validate API key labels: %w", err)
 			}
-			retained, _, err := retainedAPIKeyState(hours, requests)
-			if err != nil {
-				return err
-			}
-			for hash := range labels {
-				if _, ok := retained[hash]; !ok {
-					return fmt.Errorf("API key label references data outside retention: %s", hash)
-				}
-			}
 		}
-		return requests.ForEach(func(key, value []byte) error {
+		var retained map[string]struct{}
+		if len(labels) > 0 {
+			retained = make(map[string]struct{})
+		}
+		if err := hours.ForEach(func(hourKey, value []byte) error {
+			if value != nil {
+				return nil
+			}
+			hour := hours.Bucket(hourKey)
+			if hour == nil {
+				return nil
+			}
+			return hour.ForEach(func(key, value []byte) error {
+				if value == nil {
+					return nil
+				}
+				var dimensions Dimensions
+				if err := json.Unmarshal(key, &dimensions); err != nil {
+					return fmt.Errorf("decode dimensions while validating API key generation: %w", err)
+				}
+				if err := validateAPIKeyReferenceFields(dimensions.APIKey, dimensions.APIKeyHash, dimensions.APIKeyGeneration, generations); err != nil {
+					return err
+				}
+				if retained != nil {
+					if ref := apikey.Ref(dimensions.APIKeyGeneration, dimensions.APIKeyHash); ref != "" {
+						retained[ref] = struct{}{}
+					}
+				}
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+		if err := requests.ForEach(func(key, value []byte) error {
 			if len(key) != 16 {
 				return fmt.Errorf("invalid request key length %d", len(key))
 			}
@@ -241,8 +258,24 @@ func validateRestoreDatabaseWithCrypto(path string, crypto apikey.CryptoContext)
 			if err := json.Unmarshal(value, &detail); err != nil {
 				return fmt.Errorf("decode request detail: %w", err)
 			}
+			if err := validateAPIKeyReferenceFields(detail.APIKey, detail.APIKeyHash, detail.APIKeyGeneration, generations); err != nil {
+				return err
+			}
+			if retained != nil {
+				if ref := apikey.Ref(detail.APIKeyGeneration, detail.APIKeyHash); ref != "" {
+					retained[ref] = struct{}{}
+				}
+			}
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		for hash := range labels {
+			if _, ok := retained[hash]; !ok {
+				return fmt.Errorf("API key label references data outside retention: %s", hash)
+			}
+		}
+		return nil
 	})
 }
 
@@ -283,7 +316,7 @@ func (a *storeActor) restoreBackup(backup []byte) (*bolt.DB, error) {
 	if len(backup) > MaxDatabaseBackupBytes {
 		return a.db, errs.WithStatus(413, "backup body exceeds %d bytes", MaxDatabaseBackupBytes)
 	}
-	if err := a.flush(time.Now().UTC(), true); err != nil {
+	if err := a.flush(time.Now().UTC()); err != nil {
 		a.lastFlushErr = err
 		return a.db, err
 	}
@@ -316,7 +349,7 @@ func (a *storeActor) restoreBackup(backup []byte) (*bolt.DB, error) {
 	if err := migrateRestoreDatabase(stagedPath, a.config, a.crypto); err != nil {
 		return a.db, errs.WithStatus(400, "invalid backup database: %v", err)
 	}
-	if err := validateRestoreDatabaseWithCrypto(stagedPath, a.crypto); err != nil {
+	if err := ValidateRestoreDatabase(stagedPath); err != nil {
 		return a.db, errs.WithStatus(400, "invalid backup database: %v", err)
 	}
 

@@ -92,7 +92,7 @@ func (s *Store) run(actor *storeActor) {
 			case queryCommand:
 				now := time.Now().UTC()
 				if requiresExactStats(item.queryRange) {
-					if err := actor.flush(now, true); err != nil {
+					if err := actor.flush(now); err != nil {
 						actor.lastFlushErr = err
 						item.resp <- queryResult{err: err}
 						return false
@@ -131,7 +131,7 @@ func (s *Store) run(actor *storeActor) {
 					// The health panel needs no time range: its windows are
 					// fixed rolling buckets anchored at the current minute.
 					// A flush first makes the newest request details queryable.
-					if err := actor.flush(now, true); err != nil {
+					if err := actor.flush(now); err != nil {
 						actor.lastFlushErr = err
 						item.resp <- queryResult{err: err}
 						return false
@@ -161,7 +161,7 @@ func (s *Store) run(actor *storeActor) {
 				}
 			case requestQueryCommand:
 				now := time.Now().UTC()
-				if err := actor.flush(now, true); err != nil {
+				if err := actor.flush(now); err != nil {
 					actor.lastFlushErr = err
 					item.resp <- requestQueryResult{err: err}
 					return false
@@ -189,7 +189,7 @@ func (s *Store) run(actor *storeActor) {
 				response, err := actor.applyModelPriceSync(item.prices, item.settings, item.metadata, item.expectedRevision)
 				item.resp <- priceQueryResult{response: response, err: err}
 			case observedModelsCommand:
-				if err := actor.flush(item.now, true); err != nil {
+				if err := actor.flush(item.now); err != nil {
 					actor.lastFlushErr = err
 					item.resp <- observedModelsResult{err: err}
 					return false
@@ -197,7 +197,7 @@ func (s *Store) run(actor *storeActor) {
 				item.resp <- observedModelsResult{models: actor.observedModels(item.now)}
 			case costSnapshotCommand:
 				now := time.Now().UTC()
-				if err := actor.flush(now, true); err != nil {
+				if err := actor.flush(now); err != nil {
 					actor.lastFlushErr = err
 					item.resp <- costSnapshotResult{err: err}
 					return false
@@ -237,7 +237,7 @@ func (s *Store) run(actor *storeActor) {
 				item.resp <- configResult{generation: actor.activeGeneration, generations: cloneAPIKeyGenerations(actor.generations), err: err}
 			case backupCommand:
 				now := time.Now().UTC()
-				if err := actor.flush(now, true); err != nil {
+				if err := actor.flush(now); err != nil {
 					actor.lastFlushErr = err
 					item.resp <- backupResult{err: err}
 					return false
@@ -256,7 +256,7 @@ func (s *Store) run(actor *storeActor) {
 				db, err := actor.restoreBackup(item.backup)
 				item.resp <- restoreResult{db: db, generation: actor.activeGeneration, generations: cloneAPIKeyGenerations(actor.generations), err: err}
 			case closeCommand:
-				flushErr := actor.flush(time.Now().UTC(), true)
+				flushErr := actor.flush(time.Now().UTC())
 				closeErr := actor.db.Close()
 				item.resp <- errors.Join(flushErr, closeErr)
 				return true
@@ -272,7 +272,7 @@ func (s *Store) run(actor *storeActor) {
 						actor.lastFlushErr = fmt.Errorf("flush panic: %v", recovered)
 					}
 				}()
-				actor.lastFlushErr = actor.flush(now.UTC(), false)
+				actor.lastFlushErr = actor.flush(now.UTC())
 			}()
 		}
 		return exit
@@ -427,7 +427,7 @@ func (a *storeActor) record(usage Usage) error {
 	}
 
 	if a.lastFlushErr != nil || a.config.SyncOnRecord || a.pending >= a.config.FlushBatchSize {
-		a.lastFlushErr = a.flush(time.Now().UTC(), false)
+		a.lastFlushErr = a.flush(time.Now().UTC())
 		return a.lastFlushErr
 	}
 	return nil
@@ -437,16 +437,22 @@ func (a *storeActor) retryFailedFlush(now time.Time) error {
 	if a.lastFlushErr == nil {
 		return nil
 	}
-	a.lastFlushErr = a.flush(now, true)
+	a.lastFlushErr = a.flush(now)
 	return a.lastFlushErr
 }
 
-func (a *storeActor) flush(now time.Time, force bool) error {
+// flush persists pending aggregates and request details and runs periodic
+// retention pruning. When there are no pending writes and no prior flush error,
+// it skips opening a write transaction until pruning is due and either `since`
+// advances or an O(1) read-only probe detects expired records.
+func (a *storeActor) flush(now time.Time) error {
 	shouldPrune := a.lastPruneAt.IsZero() || now.Sub(a.lastPruneAt) >= time.Hour
-	if len(a.dirty) == 0 && len(a.pendingRequests) == 0 && !shouldPrune && !force {
+	hasPending := len(a.dirty) > 0 || len(a.pendingRequests) > 0
+	if !hasPending && !shouldPrune && a.lastFlushErr == nil {
 		return nil
 	}
 	cutoff := retentionCutoff(a.config, now)
+	cutoffNano := time.Unix(cutoff, 0).UTC().UnixNano()
 	nextSince := a.since
 	if shouldPrune {
 		cutoffTime := time.Unix(cutoff, 0).UTC()
@@ -454,8 +460,22 @@ func (a *storeActor) flush(now time.Time, force bool) error {
 			nextSince = cutoffTime
 		}
 	}
+	sinceAdvances := nextSince.After(a.since)
+	if shouldPrune && !hasPending && a.lastFlushErr == nil && !sinceAdvances {
+		hasExpired, err := a.hasExpiredRecords(cutoff, cutoffNano)
+		if err != nil {
+			return fmt.Errorf("flush database: %w", err)
+		}
+		if !hasExpired {
+			a.lastPruneAt = now
+			return nil
+		}
+	}
+
 	var nextCiphertexts map[string]string
 	var nextLabels map[string]string
+	var apiKeyStateUpdated bool
+	var prunedRequests int
 	err := a.db.Update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
 		hours := tx.Bucket(hoursBucket)
@@ -501,35 +521,85 @@ func (a *storeActor) flush(now time.Time, force bool) error {
 			return err
 		}
 		if shouldPrune {
-			if err := pruneHoursBucket(hours, cutoff); err != nil {
-				return err
-			}
-			if err := pruneRequestsBucket(requests, time.Unix(cutoff, 0).UTC().UnixNano()); err != nil {
-				return err
-			}
-			retained, ciphertexts, err := retainedAPIKeyState(hours, requests)
+			trackAPIKeys := len(a.apiKeyLabels) > 0 || len(a.apiKeyCiphertexts) > 0
+			_, deletedHourRefs, err := pruneHoursBucket(hours, cutoff, trackAPIKeys, 0)
 			if err != nil {
 				return err
 			}
-			labels := cloneStringMap(a.apiKeyLabels)
-			for hash := range labels {
-				if _, ok := retained[hash]; !ok {
-					delete(labels, hash)
+			var deletedRequestRefs map[string]struct{}
+			prunedRequests, deletedRequestRefs, err = pruneRequestsBucket(requests, cutoffNano, trackAPIKeys, 0)
+			if err != nil {
+				return err
+			}
+			deletedRefs := mergeStringSets(deletedHourRefs, deletedRequestRefs)
+			if len(deletedRefs) > 0 {
+				// Reconcile only API key refs actually touched by pruning so
+				// unaffected labels and ciphertexts avoid a full-bucket rescan.
+				retainedInHours := make(map[string]struct{}, len(deletedRefs))
+				for key := range a.data {
+					if key.Hour < cutoff {
+						continue
+					}
+					if ref := apikey.Ref(key.Dimensions.APIKeyGeneration, key.Dimensions.APIKeyHash); ref != "" {
+						if _, affected := deletedRefs[ref]; affected {
+							retainedInHours[ref] = struct{}{}
+							if len(retainedInHours) == len(deletedRefs) {
+								break
+							}
+						}
+					}
 				}
-			}
-			encoded, err := json.Marshal(labels)
-			if err != nil {
-				return err
-			}
-			if len(labels) == 0 {
-				if err := meta.Delete(apiKeyLabelsKey); err != nil {
+				needRequestRef := make(map[string]struct{})
+				needCiphertext := make(map[string]struct{})
+				for ref := range deletedRefs {
+					if _, labeled := a.apiKeyLabels[ref]; labeled {
+						if _, keptInHours := retainedInHours[ref]; !keptInHours {
+							needRequestRef[ref] = struct{}{}
+						}
+					}
+					if _, hasCiphertext := a.apiKeyCiphertexts[ref]; hasCiphertext {
+						needCiphertext[ref] = struct{}{}
+					}
+				}
+				foundRefs, foundCiphertexts, err := reconcilePrunedAPIKeyRefs(requests, needRequestRef, needCiphertext)
+				if err != nil {
 					return err
 				}
-			} else if err := meta.Put(apiKeyLabelsKey, encoded); err != nil {
-				return err
+				labels := cloneStringMap(a.apiKeyLabels)
+				labelsChanged := false
+				for ref := range needRequestRef {
+					if _, ok := foundRefs[ref]; !ok {
+						delete(labels, ref)
+						labelsChanged = true
+					}
+				}
+				if labelsChanged {
+					if len(labels) == 0 {
+						if err := meta.Delete(apiKeyLabelsKey); err != nil {
+							return err
+						}
+					} else {
+						encoded, err := json.Marshal(labels)
+						if err != nil {
+							return err
+						}
+						if err := meta.Put(apiKeyLabelsKey, encoded); err != nil {
+							return err
+						}
+					}
+				}
+				ciphertexts := cloneStringMap(a.apiKeyCiphertexts)
+				for ref := range needCiphertext {
+					if ciphertext, ok := foundCiphertexts[ref]; ok {
+						ciphertexts[ref] = ciphertext
+					} else {
+						delete(ciphertexts, ref)
+					}
+				}
+				nextCiphertexts = ciphertexts
+				nextLabels = labels
+				apiKeyStateUpdated = true
 			}
-			nextCiphertexts = ciphertexts
-			nextLabels = labels
 		}
 		return nil
 	})
@@ -549,30 +619,130 @@ func (a *storeActor) flush(now time.Time, force bool) error {
 			}
 		}
 		a.lastPruneAt = now
-		a.apiKeyCiphertexts = nextCiphertexts
-		a.apiKeyLabels = nextLabels
+		if apiKeyStateUpdated {
+			a.apiKeyCiphertexts = nextCiphertexts
+			a.apiKeyLabels = nextLabels
+		}
+		// Invalidate cached cost scans whenever expired request records were removed.
+		if prunedRequests > 0 {
+			a.costGeneration++
+		}
 	}
 	return nil
+}
+
+// hasExpiredRecords performs an O(1) read-only cursor check on the oldest
+// entries in hours and requests to determine whether retention pruning needs a
+// write transaction.
+func (a *storeActor) hasExpiredRecords(cutoff, cutoffNano int64) (bool, error) {
+	var expired bool
+	err := a.db.View(func(tx *bolt.Tx) error {
+		if tx.Bucket(metaBucket) == nil {
+			return errors.New("database buckets are missing")
+		}
+		hours := tx.Bucket(hoursBucket)
+		requests := tx.Bucket(requestsBucket)
+		if hours == nil || requests == nil {
+			return errors.New("database buckets are missing")
+		}
+		hourCursor := hours.Cursor()
+		for key, value := hourCursor.First(); key != nil; key, value = hourCursor.Next() {
+			if value != nil {
+				continue
+			}
+			if len(key) != 8 || decodeInt64(key) < cutoff {
+				expired = true
+				return nil
+			}
+			break
+		}
+		reqCursor := requests.Cursor()
+		for key, _ := reqCursor.First(); key != nil; key, _ = reqCursor.Next() {
+			if len(key) != 16 {
+				continue
+			}
+			if decodeInt64(key[:8]) < cutoffNano {
+				expired = true
+			}
+			break
+		}
+		return nil
+	})
+	return expired, err
 }
 
 func retentionCutoff(config config.Config, now time.Time) int64 {
 	return now.UTC().Add(-time.Duration(config.RetentionDays) * 24 * time.Hour).Truncate(time.Minute).Unix()
 }
 
-func pruneHoursBucket(hours *bolt.Bucket, cutoff int64) error {
+// pruneHoursBucket deletes minute sub-buckets older than cutoff. When
+// collectDeletedRefs is true, it records API key refs present in the deleted
+// buckets (using fallbackGeneration for pre-v8 records that lack a generation).
+func pruneHoursBucket(hours *bolt.Bucket, cutoff int64, collectDeletedRefs bool, fallbackGeneration uint64) (int, map[string]struct{}, error) {
 	var expired [][]byte
-	if err := hours.ForEach(func(key, value []byte) error {
-		if value == nil && decodeInt64(key) < cutoff {
+	var deletedRefs map[string]struct{}
+	cursor := hours.Cursor()
+	for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+		if value != nil {
+			continue
+		}
+		if len(key) == 8 && decodeInt64(key) >= cutoff {
+			break
+		}
+		if decodeInt64(key) < cutoff {
+			if collectDeletedRefs {
+				if hour := hours.Bucket(key); hour != nil {
+					if err := hour.ForEach(func(dimKey, dimVal []byte) error {
+						if dimVal == nil {
+							return nil
+						}
+						var fields requestAPIKeyFields
+						if err := json.Unmarshal(dimKey, &fields); err != nil {
+							return fmt.Errorf("decode dimensions while pruning API key state: %w", err)
+						}
+						if ref := prunedAPIKeyRef(fields.APIKeyGeneration, fields.APIKeyHash, fallbackGeneration); ref != "" {
+							if deletedRefs == nil {
+								deletedRefs = make(map[string]struct{})
+							}
+							deletedRefs[ref] = struct{}{}
+						}
+						return nil
+					}); err != nil {
+						return 0, nil, err
+					}
+				}
+			}
 			expired = append(expired, append([]byte(nil), key...))
 		}
-		return nil
-	}); err != nil {
-		return err
 	}
 	for _, key := range expired {
 		if err := hours.DeleteBucket(key); err != nil {
-			return err
+			return 0, nil, err
 		}
 	}
-	return nil
+	return len(expired), deletedRefs, nil
+}
+
+func prunedAPIKeyRef(generation uint64, hash string, fallbackGeneration uint64) string {
+	if generation == 0 && fallbackGeneration != 0 && hash != "" {
+		generation = fallbackGeneration
+	}
+	return apikey.Ref(generation, hash)
+}
+
+func mergeStringSets(first, second map[string]struct{}) map[string]struct{} {
+	if len(first) == 0 {
+		return second
+	}
+	if len(second) == 0 {
+		return first
+	}
+	merged := make(map[string]struct{}, len(first)+len(second))
+	for k := range first {
+		merged[k] = struct{}{}
+	}
+	for k := range second {
+		merged[k] = struct{}{}
+	}
+	return merged
 }

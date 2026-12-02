@@ -18,7 +18,7 @@ import (
 
 // version is set at build time with:
 // -X github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin.version=<version>
-var version = "0.5.1"
+var version = "0.5.2"
 
 // maxSupportedRPCSchema is intentionally independent from the SDK's latest
 // schema. Future hosts may negotiate down to this verified contract without
@@ -264,7 +264,7 @@ func pluginRegistration(schemaVersion uint32) registration {
 			Logo:             pluginLogo,
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "db", Type: pluginapi.ConfigFieldTypeString, Description: "统计数据库文件路径，填写相对路径时按 CLIProxyAPI 工作目录解析。未指定时默认保存在与 plugins 同级的 data/tokens-statistic.db。"},
-				{Name: "retention", Type: pluginapi.ConfigFieldTypeInteger, Description: "分钟级统计与请求明细的保留天数，过期自动清理。支持 1-3650 天，默认 365。"},
+				{Name: "retention", Type: pluginapi.ConfigFieldTypeInteger, Description: "分钟级统计与请求明细的保留天数，过期自动清理。支持 1-3650 天，默认 365。高流量部署建议调低至 30-90 天并配合 flush 批量写入。网页导出与导入备份上限为 64 MiB，超出请直接备份宿主机数据库文件。"},
 				{Name: "health_warn", Type: pluginapi.ConfigFieldTypeInteger, Description: "服务健康面板的降级阈值，成功率低于该值标黄。取值 0-100 且须大于 health_crit，默认 95。"},
 				{Name: "health_crit", Type: pluginapi.ConfigFieldTypeInteger, Description: "服务健康面板的异常阈值，成功率低于该值标红。取值 0-100 且须小于 health_warn，默认 80。"},
 				{Name: "flush", Type: pluginapi.ConfigFieldTypeString, Description: "批量写入数据库的间隔，支持 1s-1h，例如 5s，期间攒满 100 条也会提前写入。未指定时默认每条记录到达后立即提交。"},

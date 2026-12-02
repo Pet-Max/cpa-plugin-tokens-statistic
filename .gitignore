@@ -18,6 +18,8 @@ dist/
 *.db.lock
 *.db.tmp
 *.db.bak
+*.db.rollback
+*.db.handover
 *.db-wal
 *.db-shm
 *.db-journal
@@ -93,4 +95,4 @@ Thumbs.db
 Desktop.ini
 
 # Local-only release notes (maintained offline, not published)
-CHANGELOG.md
+/CHANGELOG.md

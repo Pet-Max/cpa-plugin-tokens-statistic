@@ -184,10 +184,26 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
+type loadedActorState struct {
+	data                 map[aggregateKey]Counters
+	since                time.Time
+	lastUsed             time.Time
+	nextRequestSeq       uint64
+	modelPrices          map[string]ModelPrice
+	priceRevision        uint64
+	priceSyncSettings    PriceSyncSettings
+	lastPriceSync        *PriceSyncMetadata
+	priceSavedAt         *time.Time
+	dashboardPreferences DashboardPreferences
+	apiKeyCiphertexts    map[string]string
+	apiKeyLabels         map[string]string
+	generations          map[uint64]apikey.APIKeyCryptoGeneration
+	activeGeneration     uint64
+}
+
 func (a *storeActor) initialize() error {
 	now := time.Now().UTC()
-	var generations map[uint64]apikey.APIKeyCryptoGeneration
-	var activeGeneration uint64
+	var loaded loadedActorState
 	if err := a.db.Update(func(tx *bolt.Tx) error {
 		meta, err := tx.CreateBucketIfNotExists(metaBucket)
 		if err != nil {
@@ -222,12 +238,20 @@ func (a *storeActor) initialize() error {
 		if err := meta.Put(sinceKey, encodeInt64(since.UnixNano())); err != nil {
 			return err
 		}
-		if err := pruneHoursBucket(hours, cutoff); err != nil {
+		collectPrunedRefs := len(meta.Get(apiKeyLabelsKey)) > 0
+		var fallbackGeneration uint64
+		if version < 8 {
+			fallbackGeneration = 1
+		}
+		_, prunedHourRefs, err := pruneHoursBucket(hours, cutoff, collectPrunedRefs, fallbackGeneration)
+		if err != nil {
 			return err
 		}
-		if err := pruneRequestsBucket(requests, time.Unix(cutoff, 0).UTC().UnixNano()); err != nil {
+		_, prunedRequestRefs, err := pruneRequestsBucket(requests, time.Unix(cutoff, 0).UTC().UnixNano(), collectPrunedRefs, fallbackGeneration)
+		if err != nil {
 			return err
 		}
+		prunedRefs := mergeStringSets(prunedHourRefs, prunedRequestRefs)
 		if err := migrateUsageSources(hours, requests, version); err != nil {
 			return err
 		}
@@ -238,191 +262,268 @@ func (a *storeActor) initialize() error {
 		if loadErr != nil {
 			return loadErr
 		}
-		generations = loadedGenerations
-		activatedGeneration, activatedGenerations, activateErr := activateAPIKeyGeneration(meta, generations, a.crypto, now)
-		if activateErr != nil {
+		if _, _, activateErr := activateAPIKeyGeneration(meta, loadedGenerations, a.crypto, now); activateErr != nil {
 			return activateErr
 		}
-		activeGeneration = activatedGeneration
-		generations = activatedGenerations
-		return meta.Put(schemaKey, encodeUint64(persistenceSchemaVersion))
+		if err := meta.Put(schemaKey, encodeUint64(persistenceSchemaVersion)); err != nil {
+			return err
+		}
+		// Validate persisted records against pre-activation generations so a
+		// newly created generation cannot adopt dangling references already on
+		// disk, and drop orphan labels only for references actually removed by
+		// startup retention pruning.
+		state, err := loadActorStateFromTx(tx, a.crypto, loadedGenerations, prunedRefs)
+		if err != nil {
+			return err
+		}
+		loaded = state
+		return nil
 	}); err != nil {
 		return fmt.Errorf("initialize database: %w", err)
 	}
-	a.generations = generations
-	a.activeGeneration = activeGeneration
-
-	return a.reload()
+	a.applyLoadedState(loaded)
+	return nil
 }
 
 // reload loads actor state from the current database handle without creating
 // buckets, migrating schema, or mutating on-disk data.
 func (a *storeActor) reload() error {
-	a.data = make(map[aggregateKey]Counters)
+	var loaded loadedActorState
+	err := a.db.View(func(tx *bolt.Tx) error {
+		state, err := loadActorStateFromTx(tx, a.crypto, nil, nil)
+		if err != nil {
+			return err
+		}
+		loaded = state
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	a.applyLoadedState(loaded)
+	return nil
+}
+
+func (a *storeActor) applyLoadedState(state loadedActorState) {
+	a.data = state.data
 	a.dirty = make(map[aggregateKey]struct{})
 	a.pending = 0
 	a.pendingRequests = nil
 	a.lastFlushErr = nil
 	a.lastPruneAt = time.Time{}
-	a.since = time.Time{}
-	a.lastUsed = time.Time{}
-	a.nextRequestSeq = 0
-	a.modelPrices = make(map[string]ModelPrice)
-	a.priceRevision = 0
-	a.priceSyncSettings = DefaultPriceSyncSettings()
-	a.lastPriceSync = nil
-	a.dashboardPreferences = defaultDashboardPreferences()
-	a.apiKeyCiphertexts = make(map[string]string)
-	a.apiKeyLabels = make(map[string]string)
-	a.generations = make(map[uint64]apikey.APIKeyCryptoGeneration)
-	a.activeGeneration = 0
+	a.since = state.since
+	a.lastUsed = state.lastUsed
+	a.nextRequestSeq = state.nextRequestSeq
+	a.modelPrices = state.modelPrices
+	a.priceRevision = state.priceRevision
+	a.priceSyncSettings = state.priceSyncSettings
+	a.lastPriceSync = state.lastPriceSync
+	a.priceSavedAt = state.priceSavedAt
+	a.dashboardPreferences = state.dashboardPreferences
+	a.apiKeyCiphertexts = state.apiKeyCiphertexts
+	a.apiKeyLabels = state.apiKeyLabels
+	a.generations = state.generations
+	a.activeGeneration = state.activeGeneration
+}
+
+// loadActorStateFromTx loads and validates persisted metadata, minute
+// aggregates, and API key references in a single transaction pass.
+//
+// When allowedGenerations is non-nil (during initialize), persisted records are
+// validated against that pre-activation generation map instead of the newly
+// persisted map. Requests are decoded into requestAPIKeyFields to validate JSON
+// syntax and API key metadata without unmarshaling full payloads on startup;
+// full RequestDetail validation is performed during backup restore and when
+// reading individual request pages.
+//
+// When an API key label has no remaining data in hours or requests, it is
+// pruned from meta only if its reference appears in prunedRefs (a writable
+// transaction after retention pruning); otherwise an error is returned.
+func loadActorStateFromTx(tx *bolt.Tx, crypto apikey.CryptoContext, allowedGenerations map[uint64]apikey.APIKeyCryptoGeneration, prunedRefs map[string]struct{}) (loadedActorState, error) {
+	state := loadedActorState{
+		data:                 make(map[aggregateKey]Counters),
+		modelPrices:          make(map[string]ModelPrice),
+		priceSyncSettings:    DefaultPriceSyncSettings(),
+		dashboardPreferences: defaultDashboardPreferences(),
+		apiKeyCiphertexts:    make(map[string]string),
+		apiKeyLabels:         make(map[string]string),
+		generations:          make(map[uint64]apikey.APIKeyCryptoGeneration),
+	}
+	meta := tx.Bucket(metaBucket)
+	hours := tx.Bucket(hoursBucket)
+	requests := tx.Bucket(requestsBucket)
+	if meta == nil || hours == nil || requests == nil {
+		return loadedActorState{}, errors.New("database buckets are missing")
+	}
+	if decodeUint64(meta.Get(schemaKey)) != persistenceSchemaVersion {
+		return loadedActorState{}, errors.New("database schema is not initialized")
+	}
+	generations, err := loadAPIKeyGenerations(meta)
+	if err != nil {
+		return loadedActorState{}, err
+	}
+	if allowedGenerations == nil {
+		allowedGenerations = generations
+	}
+	state.generations = generations
+	state.activeGeneration = findAPIKeyGeneration(generations, crypto)
+	state.since = time.Unix(0, decodeInt64(meta.Get(sinceKey))).UTC()
+	state.nextRequestSeq = decodeUint64(meta.Get(requestSequenceKey))
+	if raw := meta.Get(modelPricesKey); len(raw) > 0 {
+		var stored map[string]ModelPrice
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return loadedActorState{}, fmt.Errorf("decode model prices: %w", err)
+		}
+		normalized, err := NormalizeModelPrices(stored)
+		if err != nil {
+			return loadedActorState{}, fmt.Errorf("validate model prices: %w", err)
+		}
+		state.modelPrices = normalized
+	}
+	if raw := meta.Get(dashboardPreferencesKey); len(raw) > 0 {
+		var stored DashboardPreferences
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			fmt.Fprintf(os.Stderr, "tokens-statistic: stored dashboard preferences are unreadable, using defaults: %v\n", err)
+		} else if normalized, err := NormalizeDashboardPreferences(stored); err != nil {
+			fmt.Fprintf(os.Stderr, "tokens-statistic: stored dashboard preferences are unsupported, using defaults: %v\n", err)
+		} else {
+			state.dashboardPreferences = migrateLegacyTokenDisplayMode(normalized)
+		}
+	}
+	if raw := meta.Get(apiKeyLabelsKey); len(raw) > 0 {
+		var labels map[string]string
+		if err := json.Unmarshal(raw, &labels); err != nil {
+			return loadedActorState{}, fmt.Errorf("decode API key labels: %w", err)
+		}
+		if err := validateAPIKeyLabels(labels); err != nil {
+			return loadedActorState{}, fmt.Errorf("validate API key labels: %w", err)
+		}
+		state.apiKeyLabels = cloneStringMap(labels)
+	}
+	state.priceRevision = decodeUint64(meta.Get(modelPriceRevisionKey))
+	if state.priceRevision == 0 && len(state.modelPrices) > 0 {
+		state.priceRevision = 1
+	}
+	if raw := meta.Get(modelPriceSettingsKey); len(raw) > 0 {
+		var stored PriceSyncSettings
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return loadedActorState{}, fmt.Errorf("decode model price sync settings: %w", err)
+		}
+		normalized, err := NormalizePriceSyncSettings(stored)
+		if err != nil {
+			return loadedActorState{}, fmt.Errorf("validate model price sync settings: %w", err)
+		}
+		state.priceSyncSettings = normalized
+	}
+	if raw := meta.Get(modelPriceLastSyncKey); len(raw) > 0 {
+		var stored PriceSyncMetadata
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return loadedActorState{}, fmt.Errorf("decode model price last sync: %w", err)
+		}
+		state.lastPriceSync = &stored
+	}
+	if raw := meta.Get(modelPriceSavedAtKey); len(raw) > 0 {
+		var stored time.Time
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return loadedActorState{}, fmt.Errorf("decode model price saved at: %w", err)
+		}
+		state.priceSavedAt = &stored
+	}
+	if raw := meta.Get(lastUsedKey); len(raw) > 0 {
+		state.lastUsed = time.Unix(0, decodeInt64(raw)).UTC()
+	}
 
 	retainedHashes := make(map[string]struct{})
-	err := a.db.View(func(tx *bolt.Tx) error {
-		meta := tx.Bucket(metaBucket)
-		hours := tx.Bucket(hoursBucket)
-		requests := tx.Bucket(requestsBucket)
-		if meta == nil || hours == nil || requests == nil {
-			return errors.New("database buckets are missing")
+	if err := hours.ForEach(func(hourKey, value []byte) error {
+		if value != nil {
+			return nil
 		}
-		if decodeUint64(meta.Get(schemaKey)) != persistenceSchemaVersion {
-			return errors.New("database schema is not initialized")
+		hourBucket := hours.Bucket(hourKey)
+		if hourBucket == nil {
+			return nil
 		}
-		generations, err := loadAPIKeyGenerations(meta)
-		if err != nil {
-			return err
-		}
-		if err := validateAPIKeyGenerationReferences(hours, requests, generations); err != nil {
-			return err
-		}
-		a.generations = generations
-		a.activeGeneration = findAPIKeyGeneration(generations, a.crypto)
-		a.since = time.Unix(0, decodeInt64(meta.Get(sinceKey))).UTC()
-		a.nextRequestSeq = decodeUint64(meta.Get(requestSequenceKey))
-		if raw := meta.Get(modelPricesKey); len(raw) > 0 {
-			var stored map[string]ModelPrice
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				return fmt.Errorf("decode model prices: %w", err)
+		hour := decodeInt64(hourKey)
+		return hourBucket.ForEach(func(dimensionKey, counterValue []byte) error {
+			var dimensions Dimensions
+			if err := json.Unmarshal(dimensionKey, &dimensions); err != nil {
+				return fmt.Errorf("decode dimensions: %w", err)
 			}
-			normalized, err := NormalizeModelPrices(stored)
-			if err != nil {
-				return fmt.Errorf("validate model prices: %w", err)
+			if err := validateAPIKeyReferenceFields(dimensions.APIKey, dimensions.APIKeyHash, dimensions.APIKeyGeneration, allowedGenerations); err != nil {
+				return err
 			}
-			a.modelPrices = normalized
-		}
-		if raw := meta.Get(dashboardPreferencesKey); len(raw) > 0 {
-			var stored DashboardPreferences
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				fmt.Fprintf(os.Stderr, "tokens-statistic: stored dashboard preferences are unreadable, using defaults: %v\n", err)
-			} else if normalized, err := NormalizeDashboardPreferences(stored); err != nil {
-				fmt.Fprintf(os.Stderr, "tokens-statistic: stored dashboard preferences are unsupported, using defaults: %v\n", err)
-			} else {
-				a.dashboardPreferences = migrateLegacyTokenDisplayMode(normalized)
+			var counters Counters
+			if err := json.Unmarshal(counterValue, &counters); err != nil {
+				return fmt.Errorf("decode counters: %w", err)
 			}
-		}
-		if raw := meta.Get(apiKeyLabelsKey); len(raw) > 0 {
-			var labels map[string]string
-			if err := json.Unmarshal(raw, &labels); err != nil {
-				return fmt.Errorf("decode API key labels: %w", err)
-			}
-			if err := validateAPIKeyLabels(labels); err != nil {
-				return fmt.Errorf("validate API key labels: %w", err)
-			}
-			a.apiKeyLabels = cloneStringMap(labels)
-		}
-		a.priceRevision = decodeUint64(meta.Get(modelPriceRevisionKey))
-		if a.priceRevision == 0 && len(a.modelPrices) > 0 {
-			a.priceRevision = 1
-		}
-		if raw := meta.Get(modelPriceSettingsKey); len(raw) > 0 {
-			var stored PriceSyncSettings
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				return fmt.Errorf("decode model price sync settings: %w", err)
-			}
-			normalized, err := NormalizePriceSyncSettings(stored)
-			if err != nil {
-				return fmt.Errorf("validate model price sync settings: %w", err)
-			}
-			a.priceSyncSettings = normalized
-		}
-		if raw := meta.Get(modelPriceLastSyncKey); len(raw) > 0 {
-			var stored PriceSyncMetadata
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				return fmt.Errorf("decode model price last sync: %w", err)
-			}
-			a.lastPriceSync = &stored
-		}
-		if raw := meta.Get(modelPriceSavedAtKey); len(raw) > 0 {
-			var stored time.Time
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				return fmt.Errorf("decode model price saved at: %w", err)
-			}
-			a.priceSavedAt = &stored
-		}
-		if raw := meta.Get(lastUsedKey); len(raw) > 0 {
-			a.lastUsed = time.Unix(0, decodeInt64(raw)).UTC()
-		}
-		if err := hours.ForEach(func(hourKey, value []byte) error {
-			if value != nil {
-				return nil
-			}
-			hourBucket := hours.Bucket(hourKey)
-			if hourBucket == nil {
-				return nil
-			}
-			hour := decodeInt64(hourKey)
-			return hourBucket.ForEach(func(dimensionKey, counterValue []byte) error {
-				var dimensions Dimensions
-				if err := json.Unmarshal(dimensionKey, &dimensions); err != nil {
-					return fmt.Errorf("decode dimensions: %w", err)
-				}
-				var counters Counters
-				if err := json.Unmarshal(counterValue, &counters); err != nil {
-					return fmt.Errorf("decode counters: %w", err)
-				}
-				a.data[aggregateKey{Hour: hour, Dimensions: dimensions}] = counters
-				if ref := apikey.Ref(dimensions.APIKeyGeneration, dimensions.APIKeyHash); ref != "" {
-					retainedHashes[ref] = struct{}{}
-				}
-				return nil
-			})
-		}); err != nil {
-			return err
-		}
-		return requests.ForEach(func(_, value []byte) error {
-			if value == nil {
-				return errors.New("request bucket contains nested bucket")
-			}
-			var request RequestDetail
-			if err := json.Unmarshal(value, &request); err != nil {
-				return fmt.Errorf("decode request detail: %w", err)
-			}
-			ref := apikey.Ref(request.APIKeyGeneration, request.APIKeyHash)
-			if ref != "" && request.APIKey != "" {
-				a.apiKeyCiphertexts[ref] = request.APIKey
-			}
-			if ref != "" {
+			state.data[aggregateKey{Hour: hour, Dimensions: dimensions}] = counters
+			if ref := apikey.Ref(dimensions.APIKeyGeneration, dimensions.APIKeyHash); ref != "" {
 				retainedHashes[ref] = struct{}{}
 			}
 			return nil
 		})
-	})
-	if err != nil {
-		return err
+	}); err != nil {
+		return loadedActorState{}, err
 	}
-	for hash := range a.apiKeyLabels {
-		if _, retained := retainedHashes[hash]; !retained {
-			return fmt.Errorf("API key label references data outside retention: %s", hash)
+	if err := requests.ForEach(func(key, value []byte) error {
+		if len(key) != 16 {
+			return fmt.Errorf("invalid request key length %d", len(key))
+		}
+		if value == nil {
+			return errors.New("request bucket contains nested bucket")
+		}
+		var request requestAPIKeyFields
+		if err := json.Unmarshal(value, &request); err != nil {
+			return fmt.Errorf("decode request detail: %w", err)
+		}
+		if err := validateAPIKeyReferenceFields(request.APIKey, request.APIKeyHash, request.APIKeyGeneration, allowedGenerations); err != nil {
+			return err
+		}
+		ref := apikey.Ref(request.APIKeyGeneration, request.APIKeyHash)
+		if ref != "" && request.APIKey != "" {
+			state.apiKeyCiphertexts[ref] = request.APIKey
+		}
+		if ref != "" {
+			retainedHashes[ref] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		return loadedActorState{}, err
+	}
+	prunedLabels := false
+	for ref := range state.apiKeyLabels {
+		if _, retained := retainedHashes[ref]; retained {
+			continue
+		}
+		if _, pruned := prunedRefs[ref]; pruned {
+			delete(state.apiKeyLabels, ref)
+			prunedLabels = true
+			continue
+		}
+		return loadedActorState{}, fmt.Errorf("API key label references data outside retention: %s", ref)
+	}
+	if prunedLabels {
+		if len(state.apiKeyLabels) == 0 {
+			if err := meta.Delete(apiKeyLabelsKey); err != nil {
+				return loadedActorState{}, err
+			}
+		} else {
+			encoded, err := json.Marshal(state.apiKeyLabels)
+			if err != nil {
+				return loadedActorState{}, err
+			}
+			if err := meta.Put(apiKeyLabelsKey, encoded); err != nil {
+				return loadedActorState{}, err
+			}
 		}
 	}
-	return nil
+	return state, nil
 }
 
 func (a *storeActor) reconfigure(config config.Config, crypto apikey.CryptoContext) error {
 	if config.DataPath != a.config.DataPath {
 		return errors.New("data_path changes require opening a new store")
 	}
-	if err := a.flush(time.Now().UTC(), true); err != nil {
+	if err := a.flush(time.Now().UTC()); err != nil {
 		a.lastFlushErr = err
 		return err
 	}

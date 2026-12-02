@@ -266,6 +266,8 @@ jobs:
             -o "${{ env.PLUGIN_ID }}-v${VERSION}.dylib" .
 
       - name: Verify .dylib and default data path
+        env:
+          SKIP_GO_TESTS: "1"
         run: bash scripts/verify-darwin-arm64.sh "${{ env.PLUGIN_ID }}-v${{ needs.prepare.outputs.version }}.dylib"
 
       - name: Create zip
@@ -303,6 +305,8 @@ jobs:
             -o "${{ env.PLUGIN_ID }}-v${VERSION}.dylib" .
 
       - name: Verify .dylib and default data path
+        env:
+          SKIP_GO_TESTS: "1"
         run: bash scripts/verify-darwin-amd64.sh "${{ env.PLUGIN_ID }}-v${{ needs.prepare.outputs.version }}.dylib"
 
       - name: Create zip
@@ -346,6 +350,8 @@ jobs:
             -o "${{ env.PLUGIN_ID }}-v${VERSION}.so" .
 
       - name: Verify .so under qemu
+        env:
+          SKIP_GO_TESTS: "1"
         run: bash scripts/verify-linux-arm64.sh "${{ env.PLUGIN_ID }}-v${{ needs.prepare.outputs.version }}.so"
 
       - name: Create zip
