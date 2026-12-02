@@ -11,6 +11,18 @@
   <a href="https://github.com/Pet-Max/cpa-plugin-tokens-statistic/releases/latest"><img alt="Platform" src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey"></a>
 </p>
 
+<p align="center">If you find this plugin helpful, consider giving it a ⭐ Star. It really keeps me motivated.</p>
+
+<p align="center">
+  <a href="https://github.com/Pet-Max/cpa-plugin-tokens-statistic/stargazers">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="images/star-banner-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="images/star-banner-light.svg">
+      <img alt="Star Pet-Max/cpa-plugin-tokens-statistic on GitHub" src="images/star-banner-light.svg" width="560">
+    </picture>
+  </a>
+</p>
+
 Tokens Statistic is a usage-analytics plugin for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI). Once installed, it adds a "Tokens Statistic" page to the Management Center that records each call's model, token usage, latency, outcome, and cache hits, presenting them through service health indicators, trend charts, and multi-dimensional detail tables across any time range. All data stays in a local database and is never uploaded to third parties.
 
 <p align="center"><img src="images/desktop/en/dashboard-cards.png" width="720" alt="Metric cards"></p>

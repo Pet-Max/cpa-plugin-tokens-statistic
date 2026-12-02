@@ -11,6 +11,18 @@
   <a href="https://github.com/Pet-Max/cpa-plugin-tokens-statistic/releases/latest"><img alt="Platform" src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey"></a>
 </p>
 
+<p align="center">如果这个插件对你有帮助，欢迎点个 ⭐ Star，这是对我最好的鼓励。</p>
+
+<p align="center">
+  <a href="https://github.com/Pet-Max/cpa-plugin-tokens-statistic/stargazers">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="images/star-banner-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="images/star-banner-light.svg">
+      <img alt="Star Pet-Max/cpa-plugin-tokens-statistic on GitHub" src="images/star-banner-light.svg" width="560">
+    </picture>
+  </a>
+</p>
+
 Tokens Statistic 是一个 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 用量统计插件。安装后会在管理中心新增「Tokens Statistic」页面，记录每次调用的模型、Token 消耗与耗时，追踪成败状态与缓存命中，并以服务健康、趋势图和多维明细表呈现，支持任意时间范围查询。所有数据仅存于本地数据库，不上传第三方。
 
 <p align="center"><img src="images/desktop/cn/dashboard-cards.png" width="720" alt="指标卡片"></p>
