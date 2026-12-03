@@ -1,4 +1,4 @@
-name: Quality
+name: Check
 
 on:
   push:
@@ -10,6 +10,7 @@ on:
       - "preview.md"
       - "LICENSE"
       - "images/**"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     paths-ignore:
       - "README.md"
@@ -18,13 +19,14 @@ on:
       - "preview.md"
       - "LICENSE"
       - "images/**"
+      - ".github/ISSUE_TEMPLATE/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: quality-${{ github.workflow }}-${{ github.ref }}
+  group: Check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -87,7 +89,7 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          browser_pattern='^internal/plugin/web/|^internal/plugin/dashboard\.go$|^internal/plugin/logo\.go$|^internal/plugin/.*_browser_test\.go$|^test/|^package(-lock)?\.json$|^go\.(mod|sum)$|^\.github/workflows/quality\.yml$'
+          browser_pattern='^internal/plugin/web/|^internal/plugin/dashboard\.go$|^internal/plugin/logo\.go$|^internal/plugin/.*_browser_test\.go$|^test/|^package(-lock)?\.json$|^go\.(mod|sum)$|^\.github/workflows/Check\.yml$'
 
           # Manual runs always execute the full browser regression suite.
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then

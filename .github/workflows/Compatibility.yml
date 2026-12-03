@@ -1,4 +1,4 @@
-name: Upstream compatibility
+name: Compatibility
 
 on:
   schedule:

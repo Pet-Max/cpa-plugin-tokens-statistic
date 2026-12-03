@@ -7,21 +7,13 @@ body:
   - type: textarea
     id: request
     attributes:
-      label: "功能描述 / Feature description"
-      description: "请说明你希望增加或改进什么功能 / Describe the feature you would like to add or improve"
-    validations:
-      required: true
-
-  - type: textarea
-    id: use_case
-    attributes:
-      label: "使用场景 / Use case"
-      description: "请说明这个功能解决什么问题，以及为什么需要它 / Explain what problem this solves and why it is needed"
+      label: "功能描述与场景 / Feature & use case"
+      description: "请说明你希望增加或改进什么功能，以及它解决的使用场景 / Describe the feature or improvement you want and the use case it solves"
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: "建议方案 / Proposed solution"
-      description: "如果有具体实现想法，请在这里描述 / Describe any specific implementation ideas"
+      label: "补充方案或参考 / Proposed solution"
+      description: "可选：如有具体实现思路、界面草图或参考示例，请在这里补充 / Optional: share any implementation ideas, mockups, or examples"
