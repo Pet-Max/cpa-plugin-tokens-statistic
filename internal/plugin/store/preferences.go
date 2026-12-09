@@ -11,11 +11,12 @@ import (
 )
 
 func (s *Store) QueryDashboardPreferences() (DashboardPreferences, error) {
-	resp := make(chan preferencesResult, 1)
-	if err := s.send(preferencesQueryCommand{resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan preferencesResult) any {
+		return preferencesQueryCommand{resp: resp}
+	})
+	if err != nil {
 		return DashboardPreferences{}, err
 	}
-	result := <-resp
 	return result.preferences, result.err
 }
 
@@ -24,11 +25,12 @@ func (s *Store) SaveDashboardPreferences(preferences DashboardPreferences) (Dash
 	if err != nil {
 		return DashboardPreferences{}, errs.WithStatus(400, "%v", err)
 	}
-	resp := make(chan preferencesResult, 1)
-	if err := s.send(savePreferencesCommand{preferences: normalized, resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan preferencesResult) any {
+		return savePreferencesCommand{preferences: normalized, resp: resp}
+	})
+	if err != nil {
 		return DashboardPreferences{}, err
 	}
-	result := <-resp
 	return result.preferences, result.err
 }
 

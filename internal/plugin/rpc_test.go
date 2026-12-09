@@ -2,7 +2,9 @@ package plugin
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +21,17 @@ func TestSupportedRPCSchemaFitsSDK(t *testing.T) {
 	}
 }
 
+func TestCABISmokeSchemaMatchesNegotiation(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "..", "scripts", "abi-smoke.c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := fmt.Sprintf(`strstr(json, "\"schema_version\":%d")`, negotiateRPCSchema(math.MaxUint32))
+	if !strings.Contains(string(source), expected) {
+		t.Fatalf("C ABI smoke test must accept the negotiated future-host schema: %s", expected)
+	}
+}
+
 func TestRPCNegotiatesHostSchemaAndShutdown(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -29,9 +42,11 @@ func TestRPCNegotiatesHostSchemaAndShutdown(t *testing.T) {
 		{name: "schema 1", hostSchema: 1, wantSchema: 1},
 		{name: "schema 2", hostSchema: 2, wantSchema: 2},
 		{name: "schema 3", hostSchema: 3, wantSchema: 3},
-		{name: "future schema 4", hostSchema: 4, wantSchema: 3},
-		{name: "future schema 255", hostSchema: 255, wantSchema: 3},
-		{name: "future max schema", hostSchema: math.MaxUint32, wantSchema: 3},
+		{name: "schema 4", hostSchema: 4, wantSchema: 4},
+		{name: "schema 5", hostSchema: 5, wantSchema: 5},
+		{name: "schema 6", hostSchema: 6, wantSchema: 6},
+		{name: "future schema 255", hostSchema: 255, wantSchema: 6},
+		{name: "future max schema", hostSchema: math.MaxUint32, wantSchema: 6},
 	}
 
 	for _, test := range tests {

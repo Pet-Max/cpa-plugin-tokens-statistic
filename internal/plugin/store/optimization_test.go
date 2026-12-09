@@ -643,7 +643,7 @@ func TestSeekRequestEndAndUnfilteredFastPathMatchReferenceScan(t *testing.T) {
 		})
 	}
 
-	// Verify queryExactStats with non-zero seconds and extreme end boundary.
+	// Verify exact request scans with non-zero seconds and an extreme end boundary.
 	exactRange := Range{Name: "custom", Start: base.Add(10 * time.Second), End: base.Add(105 * time.Second)}
 	exactStats, err := st.QueryStatsByFilter(exactRange, Filter{})
 	if err != nil {

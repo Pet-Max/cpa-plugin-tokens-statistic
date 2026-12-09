@@ -22,47 +22,85 @@ const (
 	PriceSourceModelsDev = "models.dev"
 )
 
-// TokenRates stores USD prices per one million tokens for each billable counter.
+// TokenRates stores USD prices per one million tokens for each billable counter
+// (and USD per image when ImageCount > 0).
 type TokenRates struct {
-	Input         float64 `json:"input"`
-	Output        float64 `json:"output"`
-	CacheRead     float64 `json:"cache_read"`
-	CacheCreation float64 `json:"cache_creation"`
+	Input            float64 `json:"input"`
+	Output           float64 `json:"output"`
+	CacheRead        float64 `json:"cache_read"`
+	CacheCreation    float64 `json:"cache_creation"`
+	CacheCreation5m  float64 `json:"cache_creation_5m,omitempty"`
+	CacheCreation30m float64 `json:"cache_creation_30m,omitempty"`
+	CacheCreation1h  float64 `json:"cache_creation_1h,omitempty"`
+	CacheCreation12h float64 `json:"cache_creation_12h,omitempty"`
+	InputAudio       float64 `json:"input_audio,omitempty"`
+	OutputAudio      float64 `json:"output_audio,omitempty"`
+	Reasoning        float64 `json:"reasoning,omitempty"`
+	ImageOutput      float64 `json:"image_output,omitempty"`
+	ImageCount       float64 `json:"image_count,omitempty"`
 }
 
 // ContextPriceTier replaces the base rates when one request exceeds Threshold context tokens.
 type ContextPriceTier struct {
-	Threshold     uint64  `json:"threshold"`
-	Input         float64 `json:"input"`
-	Output        float64 `json:"output"`
-	CacheRead     float64 `json:"cache_read"`
-	CacheCreation float64 `json:"cache_creation"`
+	Threshold        uint64  `json:"threshold"`
+	Input            float64 `json:"input"`
+	Output           float64 `json:"output"`
+	CacheRead        float64 `json:"cache_read"`
+	CacheCreation    float64 `json:"cache_creation"`
+	CacheCreation5m  float64 `json:"cache_creation_5m,omitempty"`
+	CacheCreation30m float64 `json:"cache_creation_30m,omitempty"`
+	CacheCreation1h  float64 `json:"cache_creation_1h,omitempty"`
+	CacheCreation12h float64 `json:"cache_creation_12h,omitempty"`
+	InputAudio       float64 `json:"input_audio,omitempty"`
+	OutputAudio      float64 `json:"output_audio,omitempty"`
+	Reasoning        float64 `json:"reasoning,omitempty"`
+	ImageOutput      float64 `json:"image_output,omitempty"`
+	ImageCount       float64 `json:"image_count,omitempty"`
 }
 
-// ServiceTierPrice replaces the base price schedule for one request service tier.
+// ServiceTierPrice replaces the base price schedule for one request service or speed tier.
 // It may define its own context tiers because catalog mode pricing can vary by
-// both service tier and context size.
+// both tier and context size.
 type ServiceTierPrice struct {
-	Input         float64            `json:"input"`
-	Output        float64            `json:"output"`
-	CacheRead     float64            `json:"cache_read"`
-	CacheCreation float64            `json:"cache_creation"`
-	ContextTiers  []ContextPriceTier `json:"context_tiers,omitempty"`
+	Input            float64            `json:"input"`
+	Output           float64            `json:"output"`
+	CacheRead        float64            `json:"cache_read"`
+	CacheCreation    float64            `json:"cache_creation"`
+	CacheCreation5m  float64            `json:"cache_creation_5m,omitempty"`
+	CacheCreation30m float64            `json:"cache_creation_30m,omitempty"`
+	CacheCreation1h  float64            `json:"cache_creation_1h,omitempty"`
+	CacheCreation12h float64            `json:"cache_creation_12h,omitempty"`
+	InputAudio       float64            `json:"input_audio,omitempty"`
+	OutputAudio      float64            `json:"output_audio,omitempty"`
+	Reasoning        float64            `json:"reasoning,omitempty"`
+	ImageOutput      float64            `json:"image_output,omitempty"`
+	ImageCount       float64            `json:"image_count,omitempty"`
+	ContextTiers     []ContextPriceTier `json:"context_tiers,omitempty"`
 }
 
 // ModelPrice stores the active rates and optional synchronization provenance for one model.
 type ModelPrice struct {
-	Input           float64                     `json:"input"`
-	Output          float64                     `json:"output"`
-	CacheRead       float64                     `json:"cache_read"`
-	CacheCreation   float64                     `json:"cache_creation"`
-	ContextTiers    []ContextPriceTier          `json:"context_tiers,omitempty"`
-	ServiceTiers    map[string]ServiceTierPrice `json:"service_tiers,omitempty"`
-	AccountingMode  string                      `json:"accounting_mode,omitempty"`
-	Source          string                      `json:"source,omitempty"`
-	CatalogProvider string                      `json:"catalog_provider,omitempty"`
-	CatalogModel    string                      `json:"catalog_model,omitempty"`
-	UpdatedAt       time.Time                   `json:"updated_at,omitempty"`
+	Input            float64                     `json:"input"`
+	Output           float64                     `json:"output"`
+	CacheRead        float64                     `json:"cache_read"`
+	CacheCreation    float64                     `json:"cache_creation"`
+	CacheCreation5m  float64                     `json:"cache_creation_5m,omitempty"`
+	CacheCreation30m float64                     `json:"cache_creation_30m,omitempty"`
+	CacheCreation1h  float64                     `json:"cache_creation_1h,omitempty"`
+	CacheCreation12h float64                     `json:"cache_creation_12h,omitempty"`
+	InputAudio       float64                     `json:"input_audio,omitempty"`
+	OutputAudio      float64                     `json:"output_audio,omitempty"`
+	Reasoning        float64                     `json:"reasoning,omitempty"`
+	ImageOutput      float64                     `json:"image_output,omitempty"`
+	ImageCount       float64                     `json:"image_count,omitempty"`
+	ContextTiers     []ContextPriceTier          `json:"context_tiers,omitempty"`
+	ServiceTiers     map[string]ServiceTierPrice `json:"service_tiers,omitempty"`
+	SpeedTiers       map[string]ServiceTierPrice `json:"speed_tiers,omitempty"`
+	AccountingMode   string                      `json:"accounting_mode,omitempty"`
+	Source           string                      `json:"source,omitempty"`
+	CatalogProvider  string                      `json:"catalog_provider,omitempty"`
+	CatalogModel     string                      `json:"catalog_model,omitempty"`
+	UpdatedAt        time.Time                   `json:"updated_at,omitempty"`
 }
 
 type PriceSyncMapping struct {
@@ -170,15 +208,57 @@ func NormalizePriceSyncSettings(input PriceSyncSettings) (PriceSyncSettings, err
 }
 
 func (p ModelPrice) tokenRates() TokenRates {
-	return TokenRates{Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheCreation: p.CacheCreation}
+	return TokenRates{
+		Input:            p.Input,
+		Output:           p.Output,
+		CacheRead:        p.CacheRead,
+		CacheCreation:    p.CacheCreation,
+		CacheCreation5m:  p.CacheCreation5m,
+		CacheCreation30m: p.CacheCreation30m,
+		CacheCreation1h:  p.CacheCreation1h,
+		CacheCreation12h: p.CacheCreation12h,
+		InputAudio:       p.InputAudio,
+		OutputAudio:      p.OutputAudio,
+		Reasoning:        p.Reasoning,
+		ImageOutput:      p.ImageOutput,
+		ImageCount:       p.ImageCount,
+	}
 }
 
 func (t ContextPriceTier) tokenRates() TokenRates {
-	return TokenRates{Input: t.Input, Output: t.Output, CacheRead: t.CacheRead, CacheCreation: t.CacheCreation}
+	return TokenRates{
+		Input:            t.Input,
+		Output:           t.Output,
+		CacheRead:        t.CacheRead,
+		CacheCreation:    t.CacheCreation,
+		CacheCreation5m:  t.CacheCreation5m,
+		CacheCreation30m: t.CacheCreation30m,
+		CacheCreation1h:  t.CacheCreation1h,
+		CacheCreation12h: t.CacheCreation12h,
+		InputAudio:       t.InputAudio,
+		OutputAudio:      t.OutputAudio,
+		Reasoning:        t.Reasoning,
+		ImageOutput:      t.ImageOutput,
+		ImageCount:       t.ImageCount,
+	}
 }
 
 func (p ServiceTierPrice) tokenRates() TokenRates {
-	return TokenRates{Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheCreation: p.CacheCreation}
+	return TokenRates{
+		Input:            p.Input,
+		Output:           p.Output,
+		CacheRead:        p.CacheRead,
+		CacheCreation:    p.CacheCreation,
+		CacheCreation5m:  p.CacheCreation5m,
+		CacheCreation30m: p.CacheCreation30m,
+		CacheCreation1h:  p.CacheCreation1h,
+		CacheCreation12h: p.CacheCreation12h,
+		InputAudio:       p.InputAudio,
+		OutputAudio:      p.OutputAudio,
+		Reasoning:        p.Reasoning,
+		ImageOutput:      p.ImageOutput,
+		ImageCount:       p.ImageCount,
+	}
 }
 
 func NormalizeModelPrices(input map[string]ModelPrice) (map[string]ModelPrice, error) {
@@ -241,34 +321,46 @@ func normalizeModelPrice(model string, price ModelPrice) (ModelPrice, error) {
 	}
 	price.ContextTiers = tiers
 
-	if len(price.ServiceTiers) > maxServiceTierPrices {
-		return ModelPrice{}, fmt.Errorf("model %q must contain at most %d service tier prices", model, maxServiceTierPrices)
+	serviceTiers, err := normalizeTierPriceMap(model, "service tier", price.ServiceTiers)
+	if err != nil {
+		return ModelPrice{}, err
 	}
-	serviceTiers := make(map[string]ServiceTierPrice, len(price.ServiceTiers))
-	for rawTier, rawSchedule := range price.ServiceTiers {
+	price.ServiceTiers = serviceTiers
+	speedTiers, err := normalizeTierPriceMap(model, "speed tier", price.SpeedTiers)
+	if err != nil {
+		return ModelPrice{}, err
+	}
+	price.SpeedTiers = speedTiers
+	return price, nil
+}
+
+func normalizeTierPriceMap(model, kind string, input map[string]ServiceTierPrice) (map[string]ServiceTierPrice, error) {
+	if len(input) > maxServiceTierPrices {
+		return nil, fmt.Errorf("model %q must contain at most %d %s prices", model, maxServiceTierPrices, kind)
+	}
+	if len(input) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]ServiceTierPrice, len(input))
+	for rawTier, rawSchedule := range input {
 		tier := strings.ToLower(strings.TrimSpace(rawTier))
 		if tier == "" || !validOptionalDimension(tier) {
-			return ModelPrice{}, fmt.Errorf("service tier %q for model %q is invalid or too long", rawTier, model)
+			return nil, fmt.Errorf("%s %q for model %q is invalid or too long", kind, rawTier, model)
 		}
-		if _, exists := serviceTiers[tier]; exists {
-			return ModelPrice{}, fmt.Errorf("service tier prices for model %q normalize to the same tier %q", model, tier)
+		if _, exists := out[tier]; exists {
+			return nil, fmt.Errorf("%s prices for model %q normalize to the same tier %q", kind, model, tier)
 		}
-		if err := validateTokenRates(rawSchedule.tokenRates(), model, "service tier "+tier); err != nil {
-			return ModelPrice{}, err
+		if err := validateTokenRates(rawSchedule.tokenRates(), model, kind+" "+tier); err != nil {
+			return nil, err
 		}
-		scheduleTiers, err := normalizeContextPriceTiers(model, "service tier "+tier+" ", rawSchedule.ContextTiers)
+		scheduleTiers, err := normalizeContextPriceTiers(model, kind+" "+tier+" ", rawSchedule.ContextTiers)
 		if err != nil {
-			return ModelPrice{}, err
+			return nil, err
 		}
 		rawSchedule.ContextTiers = scheduleTiers
-		serviceTiers[tier] = rawSchedule
+		out[tier] = rawSchedule
 	}
-	if len(serviceTiers) == 0 {
-		price.ServiceTiers = nil
-	} else {
-		price.ServiceTiers = serviceTiers
-	}
-	return price, nil
+	return out, nil
 }
 
 func normalizeContextPriceTiers(model, scope string, input []ContextPriceTier) ([]ContextPriceTier, error) {
@@ -301,6 +393,15 @@ func validateTokenRates(rates TokenRates, model, scope string) error {
 		{name: "output", price: rates.Output},
 		{name: "cache read", price: rates.CacheRead},
 		{name: "cache creation", price: rates.CacheCreation},
+		{name: "cache creation 5m", price: rates.CacheCreation5m},
+		{name: "cache creation 30m", price: rates.CacheCreation30m},
+		{name: "cache creation 1h", price: rates.CacheCreation1h},
+		{name: "cache creation 12h", price: rates.CacheCreation12h},
+		{name: "input audio", price: rates.InputAudio},
+		{name: "output audio", price: rates.OutputAudio},
+		{name: "reasoning", price: rates.Reasoning},
+		{name: "image output", price: rates.ImageOutput},
+		{name: "image count", price: rates.ImageCount},
 	} {
 		if err := validateTokenPrice(value.price, model, scope+" "+value.name); err != nil {
 			return err
@@ -320,40 +421,57 @@ func validOptionalDimension(value string) bool {
 	return value == "" || utf8.ValidString(value) && utf8.RuneCountInString(value) <= MaxDimensionRunes
 }
 
-func sameEditableModelPrice(left, right ModelPrice) bool {
-	if left.Input != right.Input || left.Output != right.Output || left.CacheRead != right.CacheRead || left.CacheCreation != right.CacheCreation || left.AccountingMode != right.AccountingMode || len(left.ContextTiers) != len(right.ContextTiers) || len(left.ServiceTiers) != len(right.ServiceTiers) {
+func sameContextTiers(left, right []ContextPriceTier) bool {
+	if len(left) != len(right) {
 		return false
 	}
-	for index := range left.ContextTiers {
-		if left.ContextTiers[index] != right.ContextTiers[index] {
+	for i := range left {
+		if left[i] != right[i] {
 			return false
-		}
-	}
-	for tier, leftSchedule := range left.ServiceTiers {
-		rightSchedule, ok := right.ServiceTiers[tier]
-		if !ok || leftSchedule.Input != rightSchedule.Input || leftSchedule.Output != rightSchedule.Output || leftSchedule.CacheRead != rightSchedule.CacheRead || leftSchedule.CacheCreation != rightSchedule.CacheCreation || len(leftSchedule.ContextTiers) != len(rightSchedule.ContextTiers) {
-			return false
-		}
-		for index := range leftSchedule.ContextTiers {
-			if leftSchedule.ContextTiers[index] != rightSchedule.ContextTiers[index] {
-				return false
-			}
 		}
 	}
 	return true
+}
+
+func sameTierPriceMaps(left, right map[string]ServiceTierPrice) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for tier, leftSchedule := range left {
+		rightSchedule, ok := right[tier]
+		if !ok || leftSchedule.tokenRates() != rightSchedule.tokenRates() || !sameContextTiers(leftSchedule.ContextTiers, rightSchedule.ContextTiers) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameEditableModelPrice(left, right ModelPrice) bool {
+	return left.tokenRates() == right.tokenRates() &&
+		left.AccountingMode == right.AccountingMode &&
+		sameContextTiers(left.ContextTiers, right.ContextTiers) &&
+		sameTierPriceMaps(left.ServiceTiers, right.ServiceTiers) &&
+		sameTierPriceMaps(left.SpeedTiers, right.SpeedTiers)
+}
+
+func cloneTierPriceMap(input map[string]ServiceTierPrice) map[string]ServiceTierPrice {
+	if len(input) == 0 {
+		return nil
+	}
+	out := make(map[string]ServiceTierPrice, len(input))
+	for tier, schedule := range input {
+		schedule.ContextTiers = append([]ContextPriceTier(nil), schedule.ContextTiers...)
+		out[tier] = schedule
+	}
+	return out
 }
 
 func CloneModelPrices(input map[string]ModelPrice) map[string]ModelPrice {
 	result := make(map[string]ModelPrice, len(input))
 	for model, price := range input {
 		price.ContextTiers = append([]ContextPriceTier(nil), price.ContextTiers...)
-		if len(price.ServiceTiers) > 0 {
-			price.ServiceTiers = make(map[string]ServiceTierPrice, len(price.ServiceTiers))
-			for tier, schedule := range input[model].ServiceTiers {
-				schedule.ContextTiers = append([]ContextPriceTier(nil), schedule.ContextTiers...)
-				price.ServiceTiers[tier] = schedule
-			}
-		}
+		price.ServiceTiers = cloneTierPriceMap(price.ServiceTiers)
+		price.SpeedTiers = cloneTierPriceMap(price.SpeedTiers)
 		result[model] = price
 	}
 	return result

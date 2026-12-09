@@ -34,6 +34,7 @@ type registeredRoutes struct {
 	statsTrendPath   string
 	statsGroupsPath  string
 	statsHealthPath  string
+	exportPath       string
 	requestsPath     string
 	costsPath        string
 	exchangeRatePath string
@@ -68,6 +69,7 @@ func (r *pluginRuntime) registerManagement(raw []byte) (managementRegistrationRe
 		statsTrendPath:   managementBase + "/stats/trends",
 		statsGroupsPath:  managementBase + "/stats/groups",
 		statsHealthPath:  managementBase + "/stats/health",
+		exportPath:       managementBase + "/export",
 		requestsPath:     managementBase + "/requests",
 		costsPath:        managementBase + "/costs",
 		exchangeRatePath: managementBase + "/exchange-rate",
@@ -116,6 +118,11 @@ func (r *pluginRuntime) registerManagement(raw []byte) (managementRegistrationRe
 				Method:      http.MethodGet,
 				Path:        "/plugins/" + pluginID + "/requests",
 				Description: "Read paginated per-request token usage details.",
+			},
+			{
+				Method:      http.MethodGet,
+				Path:        "/plugins/" + pluginID + "/export",
+				Description: "Read one consistent request and group snapshot for CSV export.",
 			},
 			{
 				Method:      http.MethodGet,
@@ -246,6 +253,11 @@ func (r *pluginRuntime) dispatchManagement(request pluginapi.ManagementRequest, 
 			return methodNotAllowed(http.MethodGet), nil
 		}
 		return r.requestsResponse(request)
+	case routes.exportPath:
+		if !strings.EqualFold(request.Method, http.MethodGet) {
+			return methodNotAllowed(http.MethodGet), nil
+		}
+		return r.exportResponse(request)
 	case routes.costsPath:
 		if !strings.EqualFold(request.Method, http.MethodGet) {
 			return methodNotAllowed(http.MethodGet), nil
@@ -307,11 +319,41 @@ func (r *pluginRuntime) dispatchManagement(request pluginapi.ManagementRequest, 
 	}
 }
 
+func queryOptionsFromRequest(request pluginapi.ManagementRequest) (store.QueryOptions, error) {
+	scope, err := store.ParseScope(request.Query.Get("scope"))
+	if err != nil {
+		return store.QueryOptions{}, err
+	}
+	tzMinutes := 0
+	if raw := request.Query.Get("tz"); raw != "" {
+		value, convErr := strconv.Atoi(raw)
+		if convErr != nil || value < -840 || value > 840 {
+			return store.QueryOptions{}, errs.WithStatus(http.StatusBadRequest, "tz must be an integer between -840 and 840 minutes")
+		}
+		tzMinutes = value
+	}
+	tzName := request.Query.Get("tz_name")
+	loc, _, err := store.ParseTimeLocation(tzName, tzMinutes)
+	if err != nil {
+		return store.QueryOptions{}, err
+	}
+	return store.QueryOptions{
+		Scope:     scope,
+		TZName:    strings.TrimSpace(tzName),
+		TZMinutes: tzMinutes,
+		Location:  loc,
+	}, nil
+}
+
 func (r *pluginRuntime) statsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
+	}
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
 	apiKeyIdentities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
@@ -321,7 +363,7 @@ func (r *pluginRuntime) statsResponse(request pluginapi.ManagementRequest) (plug
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	stats, err := r.store.QueryStatsByFilter(queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)))
+	stats, err := r.store.QueryStatsWithOptions(queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), opts)
 	if err != nil {
 		status := errs.HTTPStatus(err)
 		return jsonResponse(status, map[string]any{"error": err.Error()}), nil
@@ -358,6 +400,10 @@ func scopeModelFilter(request pluginapi.ManagementRequest, filter store.Filter) 
 func (r *pluginRuntime) initialStatsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
 	queryRange, filter, err := r.statsFilter(request)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
@@ -366,7 +412,7 @@ func (r *pluginRuntime) initialStatsResponse(request pluginapi.ManagementRequest
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	stats, err := r.store.QueryInitialStatsByFilterWithGranularity(queryRange, filter, granularity)
+	stats, err := r.store.QueryInitialStatsWithOptions(queryRange, filter, granularity, opts)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
@@ -377,6 +423,10 @@ func (r *pluginRuntime) initialStatsResponse(request pluginapi.ManagementRequest
 func (r *pluginRuntime) statsTrendResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
 	queryRange, filter, err := r.statsFilter(request)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
@@ -385,7 +435,7 @@ func (r *pluginRuntime) statsTrendResponse(request pluginapi.ManagementRequest) 
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	stats, err := r.store.QueryStatsTrendByFilterWithGranularity(queryRange, filter, granularity)
+	stats, err := r.store.QueryStatsTrendWithOptions(queryRange, filter, granularity, opts)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
@@ -395,30 +445,23 @@ func (r *pluginRuntime) statsTrendResponse(request pluginapi.ManagementRequest) 
 // healthStatsResponse serves the dashboard health panel. Unlike every other
 // stats surface it takes no time-range parameters: the panel is defined by
 // fixed rolling windows anchored at the current moment. Object dimensions
-// (source, scope_model, API key refs) still apply. The optional `tz` query
-// parameter is the viewer's offset east of UTC in minutes (the inverse of
-// JavaScript's getTimezoneOffset) and aligns bucket boundaries to the
-// viewer's local clock.
+// (source, scope_model, API key refs), scope, and tz_name / tz timezone alignment apply.
 func (r *pluginRuntime) healthStatsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
 	apiKeyIdentities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	tzMinutes := 0
-	if raw := request.Query.Get("tz"); raw != "" {
-		value, err := strconv.Atoi(raw)
-		if err != nil || value < -840 || value > 840 {
-			return jsonResponse(http.StatusBadRequest, map[string]any{"error": "tz must be an integer between -840 and 840 minutes"}), nil
-		}
-		tzMinutes = value
-	}
 	filter := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
-	health, err := r.store.QueryHealthByFilter(filter, tzMinutes)
+	health, err := r.store.QueryHealthWithOptions(filter, opts)
 	if err != nil {
 		status := errs.HTTPStatus(err)
 		return jsonResponse(status, map[string]any{"error": err.Error()}), nil
@@ -431,13 +474,14 @@ func (r *pluginRuntime) healthStatsResponse(request pluginapi.ManagementRequest)
 func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
 	queryRange, filter, err := r.statsFilter(request)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	// Intersect global scope_model with the table-local model filter semantically
-	// (treating untitled-model sentinels as equivalent) and short-circuit to an empty
-	// page when the two filters are disjoint.
 	disjointModelFilter := false
 	if localModel := store.NormalizeDimension(request.Query.Get("model")); localModel != "" {
 		if filter.Model == "" {
@@ -467,11 +511,12 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 			SchemaVersion: 2,
 			GeneratedAt:   time.Now().UTC(),
 			Range:         queryRange.Name,
+			Scope:         opts.Scope,
 			Items:         []store.GroupStats{},
 			Total:         0,
 		}
 	} else {
-		stats, err = r.store.QueryGroupsByFilter(queryRange, filter, spec)
+		stats, err = r.store.QueryGroupsWithCosts(queryRange, filter, spec, opts)
 		if err != nil {
 			return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 		}
@@ -493,7 +538,8 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 		stats.Items = items
 		stats.Total = len(items)
 	}
-	if err := sortGroupStats(stats.Items, request.Query.Get("sort"), request.Query.Get("direction"), r.groupSortValues(queryRange, filter, request.Query.Get("sort"))); err != nil {
+	sortKey := request.Query.Get("sort")
+	if err := sortGroupStats(stats.Items, sortKey, request.Query.Get("direction")); err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
 	offset, err := parseNonNegativeQueryInt(request.Query.Get("offset"), 0, "offset")
@@ -516,7 +562,7 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 	return r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations), nil
 }
 
-func sortGroupStats(items []store.GroupStats, sortKey, direction string, aux map[string]groupSortAux) error {
+func sortGroupStats(items []store.GroupStats, sortKey, direction string) error {
 	if sortKey == "" {
 		sortKey = "total_tokens"
 	}
@@ -552,7 +598,7 @@ func sortGroupStats(items []store.GroupStats, sortKey, direction string, aux map
 		case "reasoning_effort":
 			return item.ReasoningEffort
 		case "price_source":
-			return aux[item.Model].priceSource
+			return strings.Join(item.PriceSources, ",")
 		default:
 			return ""
 		}
@@ -583,18 +629,25 @@ func sortGroupStats(items []store.GroupStats, sortKey, direction string, aux map
 			return 0
 		}
 	}
+	costForItem := func(item store.GroupStats) (bool, float64) {
+		if item.EstimatedCost != nil {
+			return item.EstimatedCost.PricedRequests > 0, item.EstimatedCost.TotalUSD
+		}
+		return false, 0
+	}
 	sort.SliceStable(items, func(i, j int) bool {
 		var less bool
 		if sortKey == "estimated_cost" {
-			left, right := aux[items[i].Model], aux[items[j].Model]
-			if left.hasCost != right.hasCost {
-				return left.hasCost
+			lHas, lUSD := costForItem(items[i])
+			rHas, rUSD := costForItem(items[j])
+			if lHas != rHas {
+				return lHas
 			}
-			if !left.hasCost {
+			if !lHas {
 				return store.CompareDimensions(items[i].Dimensions, items[j].Dimensions) < 0
 			}
-			less = left.totalUSD < right.totalUSD
-			if left.totalUSD == right.totalUSD {
+			less = lUSD < rUSD
+			if lUSD == rUSD {
 				return store.CompareDimensions(items[i].Dimensions, items[j].Dimensions) < 0
 			}
 		} else {
@@ -615,54 +668,11 @@ func sortGroupStats(items []store.GroupStats, sortKey, direction string, aux map
 	return nil
 }
 
-// groupSortAux carries the price-book-derived sort values that do not live in
-// store.GroupStats: the aggregated cost for the requested range and the current
-// price-book source per model.
-type groupSortAux struct {
-	hasCost     bool
-	totalUSD    float64
-	priceSource string
-}
-
-// groupSortValues builds the auxiliary sort values for the requested sort key.
-// Failures degrade to an empty map so sorting falls back to the
-// store.CompareDimensions tiebreak instead of failing the whole table.
-func (r *pluginRuntime) groupSortValues(queryRange store.Range, filter store.Filter, sortKey string) map[string]groupSortAux {
-	aux := make(map[string]groupSortAux)
-	if r.store == nil {
-		return aux
-	}
-	if sortKey == "estimated_cost" {
-		costs, err := r.store.QueryCostsByFilter(queryRange, filter)
-		if err != nil {
-			return aux
-		}
-		for _, item := range costs.Models {
-			prev := aux[item.Model]
-			prev.hasCost = prev.hasCost || item.PricedRequests > 0
-			prev.totalUSD += item.TotalUSD
-			aux[item.Model] = prev
-		}
-		return aux
-	}
-	if sortKey == "price_source" {
-		book, err := r.store.QueryPriceBook()
-		if err != nil {
-			return aux
-		}
-		for model, entry := range book.Prices {
-			aux[model] = groupSortAux{priceSource: entry.Source}
-		}
-		if _, ok := aux[""]; !ok {
-			if legacy, ok := book.Prices[store.LegacyUntitledModelName]; ok {
-				aux[""] = groupSortAux{priceSource: legacy.Source}
-			}
-		}
-	}
-	return aux
-}
-
 func (r *pluginRuntime) requestsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
 	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
@@ -684,7 +694,7 @@ func (r *pluginRuntime) requestsResponse(request pluginapi.ManagementRequest) (p
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	page, err := r.store.QueryRequestPageByFilter(queryRange, offset, limit, request.Query.Get("model"), scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), request.Query.Get("result"))
+	page, err := r.store.QueryRequestPageWithOptions(queryRange, offset, limit, request.Query.Get("model"), scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), request.Query.Get("result"), opts)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
@@ -692,7 +702,53 @@ func (r *pluginRuntime) requestsResponse(request pluginapi.ManagementRequest) (p
 	return r.sensitiveJSONResponse(http.StatusOK, &page, r.crypto, generations), nil
 }
 
+func (r *pluginRuntime) exportResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
+	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.store == nil {
+		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
+	}
+	identities, err := apiKeyIdentitiesFromRequest(request, r.store)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
+	filter := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), identities))
+	tables := store.ExportFilters{
+		Model:         store.NormalizeDimension(request.Query.Get("model")),
+		RequestModel:  request.Query.Get("request_model"),
+		RequestSource: request.Query.Get("request_source"),
+		RequestResult: request.Query.Get("request_result"),
+	}
+	// Group exclusions use the same normalization as the paged group endpoint.
+	for _, model := range request.Query["exclude_model"] {
+		if model = store.NormalizeDimension(model); model != "" {
+			tables.ExcludedModels = append(tables.ExcludedModels, model)
+		}
+	}
+	payload, err := r.store.QueryExportWithOptions(queryRange, filter, opts, tables)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
+	if err := sortGroupStats(payload.Groups, request.Query.Get("sort"), request.Query.Get("direction")); err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
+	_, generations := r.store.APIKeyCryptoState()
+	return r.sensitiveJSONResponse(http.StatusOK, &payload, r.crypto, generations), nil
+}
+
 func (r *pluginRuntime) costsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+	opts, err := queryOptionsFromRequest(request)
+	if err != nil {
+		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	}
 	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
@@ -706,7 +762,7 @@ func (r *pluginRuntime) costsResponse(request pluginapi.ManagementRequest) (plug
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
-	costs, err := r.store.QueryCostsByFilter(queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)))
+	costs, err := r.store.QueryCostsWithOptions(queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), opts)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}
@@ -858,19 +914,26 @@ func (r *pluginRuntime) savePricesResponse(request pluginapi.ManagementRequest) 
 		return jsonResponse(http.StatusRequestEntityTooLarge, map[string]any{"error": "model prices JSON is too large"}), nil
 	}
 	var input struct {
-		Prices       map[string]store.ModelPrice `json:"prices"`
-		SyncSettings *store.PriceSyncSettings    `json:"sync_settings,omitempty"`
+		Prices           map[string]store.ModelPrice `json:"prices"`
+		SyncSettings     *store.PriceSyncSettings    `json:"sync_settings,omitempty"`
+		ExpectedRevision *uint64                     `json:"expected_revision,omitempty"`
 	}
 	if err := decodeStrictJSON(request.Body, &input); err != nil || input.Prices == nil {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
 	}
 	r.mu.RLock()
-	store := r.store
+	st := r.store
 	r.mu.RUnlock()
-	if store == nil {
+	if st == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	priceBook, err := store.SavePriceBook(input.Prices, input.SyncSettings)
+	expectedRevision := input.ExpectedRevision
+	if expectedRevision == nil {
+		// Omitted revisions permit initial creation, never an unchecked overwrite.
+		zero := uint64(0)
+		expectedRevision = &zero
+	}
+	priceBook, err := st.SavePriceBookWithRevision(input.Prices, input.SyncSettings, expectedRevision)
 	if err != nil {
 		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
 	}

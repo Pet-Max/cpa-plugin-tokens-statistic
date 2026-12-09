@@ -86,6 +86,16 @@ func (l *storeLease) claim() error {
 	if l == nil {
 		return errors.New("database handover lease is nil")
 	}
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err == nil {
+		tmpPath := fmt.Sprintf("%s.tmp.%s", l.path, hex.EncodeToString(suffix[:]))
+		if writeErr := os.WriteFile(tmpPath, []byte(l.token+"\n"), 0o600); writeErr == nil {
+			if renameErr := os.Rename(tmpPath, l.path); renameErr == nil {
+				return nil
+			}
+			_ = os.Remove(tmpPath)
+		}
+	}
 	if err := os.WriteFile(l.path, []byte(l.token+"\n"), 0o600); err != nil {
 		return fmt.Errorf("write database handover marker: %w", err)
 	}

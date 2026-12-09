@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -49,17 +50,18 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (s *Store) Backup() ([]byte, error) {
-	resp := make(chan backupResult, 1)
-	if err := s.send(backupCommand{resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan backupResult) any {
+		return backupCommand{resp: resp}
+	})
+	if err != nil {
 		return nil, err
 	}
-	result := <-resp
 	return result.data, result.err
 }
 
 // RestoreBackup replaces the live database with a previously exported backup while
-// keeping the store actor and handover lease alive. It locks stateMu directly so
-// concurrent cost scans cannot observe a half-swapped *bolt.DB handle.
+// keeping the store actor and handover lease alive. stateMu serializes handle
+// replacement; pinned readers finish before the replaced database can close.
 func (s *Store) RestoreBackup(backup []byte) error {
 	if len(backup) == 0 {
 		return errs.WithStatus(400, "backup body must not be empty")
@@ -71,12 +73,20 @@ func (s *Store) RestoreBackup(backup []byte) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if s.closed {
-		return errors.New("store is closed")
+		return ErrStoreClosed
 	}
 
 	resp := make(chan restoreResult, 1)
-	s.commands <- restoreCommand{backup: append([]byte(nil), backup...), resp: resp}
-	result := <-resp
+	cmd := restoreCommand{backup: append([]byte(nil), backup...), resp: resp}
+	select {
+	case <-s.done:
+		return s.terminalFailure()
+	case s.commands <- cmd:
+	}
+	result, err := waitResponse(s, resp)
+	if err != nil {
+		return err
+	}
 	if result.db != nil {
 		s.db = result.db
 		s.cryptoMu.Lock()
@@ -92,44 +102,92 @@ func (s *Store) RestoreBackup(backup []byte) error {
 	return result.err
 }
 
-func recoverInterruptedRestore(dataPath string) error {
+func isDatabaseLockContention(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, bolt.ErrTimeout) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) on Windows,
+		// plus common Unix lock errors when probing a live bbolt handle.
+		return errno == 32 || errno == 33 || errno == syscall.EAGAIN || errno == syscall.EACCES
+	}
+	return false
+}
+
+func recoverInterruptedRestore(dataPath string) (bool, error) {
 	rollbackPath := dataPath + ".rollback"
 	rollbackInfo, err := os.Stat(rollbackPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("stat restore rollback database: %w", err)
+		return false, fmt.Errorf("stat restore rollback database: %w", err)
 	}
 	if rollbackInfo.IsDir() {
-		return fmt.Errorf("restore rollback path is a directory: %s", rollbackPath)
+		return false, fmt.Errorf("restore rollback path is a directory: %s", rollbackPath)
 	}
 
 	liveInfo, err := os.Stat(dataPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist), err == nil && !liveInfo.IsDir() && liveInfo.Size() == 0:
+		if validateErr := validateDatabaseFile(rollbackPath, true); validateErr != nil {
+			return false, fmt.Errorf("validate restore rollback database: %w", validateErr)
+		}
 		if err == nil {
 			if removeErr := os.Remove(dataPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return fmt.Errorf("remove empty live database before rollback recovery: %w", removeErr)
+				return false, fmt.Errorf("remove empty live database before rollback recovery: %w", removeErr)
 			}
 		}
 		if renameErr := os.Rename(rollbackPath, dataPath); renameErr != nil {
-			return fmt.Errorf("recover restore rollback database: %w", renameErr)
+			return false, fmt.Errorf("recover restore rollback database: %w", renameErr)
 		}
+		_ = syncDir(filepath.Dir(dataPath))
 		fmt.Fprintln(os.Stderr, "tokens-statistic: recovered database from interrupted restore rollback")
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("stat live database during restore recovery: %w", err)
+		return false, fmt.Errorf("stat live database during restore recovery: %w", err)
 	default:
-		// A usable live database already exists; drop the leftover rollback file.
-		if removeErr := os.Remove(rollbackPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return fmt.Errorf("remove stale restore rollback database: %w", removeErr)
+		// Never drop the rollback file merely because a non-empty live file
+		// exists: verify the live database is actually valid first. If another
+		// instance holds the flock right now, defer cleanup until Open acquires
+		// and initializes the database cleanly.
+		liveErr := validateDatabaseFile(dataPath, true)
+		if liveErr == nil {
+			if removeErr := os.Remove(rollbackPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return false, fmt.Errorf("remove stale restore rollback database: %w", removeErr)
+			}
+			return false, nil
 		}
-		return nil
+		if isDatabaseLockContention(liveErr) {
+			return true, nil
+		}
+		if rollbackErr := validateDatabaseFile(rollbackPath, true); rollbackErr != nil {
+			return false, fmt.Errorf("live database is invalid (%w) and rollback database is unusable (%v)", liveErr, rollbackErr)
+		}
+		corruptPath := dataPath + ".corrupt"
+		_ = os.Remove(corruptPath)
+		if renameErr := os.Rename(dataPath, corruptPath); renameErr != nil {
+			return false, fmt.Errorf("quarantine corrupt live database (%w): %v", liveErr, renameErr)
+		}
+		if renameErr := os.Rename(rollbackPath, dataPath); renameErr != nil {
+			_ = os.Rename(corruptPath, dataPath)
+			return false, fmt.Errorf("promote rollback database over corrupt live database: %w", renameErr)
+		}
+		_ = syncDir(filepath.Dir(dataPath))
+		fmt.Fprintln(os.Stderr, "tokens-statistic: recovered rollback database over corrupt live file")
+		return false, nil
 	}
 }
 
 func ValidateRestoreDatabase(path string) error {
+	return validateDatabaseFile(path, false)
+}
+
+func validateDatabaseFile(path string, allowOlderSchema bool) error {
 	db, err := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true, Timeout: storeOpenProbeTimeout})
 	if err != nil {
 		return fmt.Errorf("open staged restore database: %w", err)
@@ -153,7 +211,11 @@ func ValidateRestoreDatabase(path string) error {
 			return errors.New("database buckets are missing")
 		}
 		version := decodeUint64(meta.Get(schemaKey))
-		if version != persistenceSchemaVersion {
+		if allowOlderSchema {
+			if version > persistenceSchemaVersion {
+				return fmt.Errorf("unsupported restore schema version %d", version)
+			}
+		} else if version != persistenceSchemaVersion {
 			return fmt.Errorf("unsupported restore schema version %d", version)
 		}
 		generations, err := loadAPIKeyGenerations(meta)

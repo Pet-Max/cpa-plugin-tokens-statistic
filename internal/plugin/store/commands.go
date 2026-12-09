@@ -3,6 +3,7 @@ package store
 import (
 	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/apikey"
 	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/config"
+	bolt "go.etcd.io/bbolt"
 	"time"
 )
 
@@ -22,22 +23,28 @@ const (
 )
 
 type queryCommand struct {
-	queryRange  Range
-	filter      Filter
-	spec        GroupSpec
-	mode        statsQueryMode
-	tzMinutes   int
-	granularity string
-	resp        chan queryResult
+	includeCosts bool
+	queryRange   Range
+	filter       Filter
+	spec         GroupSpec
+	mode         statsQueryMode
+	tzMinutes    int
+	tzName       string
+	location     *time.Location
+	scope        string
+	granularity  string
+	resp         chan queryResult
 }
 
 type queryResult struct {
-	stats   StatsResponse
-	initial InitialStatsResponse
-	trend   StatsTrendResponse
-	groups  GroupStatsPage
-	health  HealthResponse
-	err     error
+	costSnapshot costQuerySnapshot
+	costTx       *bolt.Tx
+	stats        StatsResponse
+	initial      InitialStatsResponse
+	trend        StatsTrendResponse
+	groups       GroupStatsPage
+	health       HealthResponse
+	err          error
 }
 
 type requestQueryCommand struct {
@@ -47,6 +54,7 @@ type requestQueryCommand struct {
 	model      string
 	filter     Filter
 	result     string
+	scope      string
 	resp       chan requestQueryResult
 }
 
@@ -61,9 +69,10 @@ type priceQueryResult struct {
 	err      error
 }
 type savePricesCommand struct {
-	prices   map[string]ModelPrice
-	settings *PriceSyncSettings
-	resp     chan priceQueryResult
+	prices           map[string]ModelPrice
+	settings         *PriceSyncSettings
+	expectedRevision *uint64
+	resp             chan priceQueryResult
 }
 type syncPricesCommand struct {
 	prices           map[string]ModelPrice
@@ -83,6 +92,7 @@ type observedModelsResult struct {
 type costSnapshotCommand struct {
 	queryRange Range
 	filter     Filter
+	scope      string
 	resp       chan costSnapshotResult
 }
 type costSnapshotResult struct {

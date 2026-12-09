@@ -117,7 +117,8 @@ func TestQueryHealthByFilterRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if err := st.Record(Usage{Dimensions: Dimensions{Model: "m", Failed: true, Provider: "openai-compatibility", ExecutorType: "openaicompatexecutor"}, RequestedAt: time.Now().UTC(), Counters: Counters{Requests: 1, FailedRequests: 1, TotalTokens: 9, InputTokens: 6, CacheReadTokens: 3}}); err != nil {
+	// Cache reads are already included in the OpenAI-style input total.
+	if err := st.Record(Usage{Dimensions: Dimensions{Model: "m", Failed: true, Provider: "openai-compatibility", ExecutorType: "openaicompatexecutor"}, RequestedAt: time.Now().UTC(), Counters: Counters{Requests: 1, FailedRequests: 1, TotalTokens: 6, InputTokens: 6, CacheReadTokens: 3}}); err != nil {
 		t.Fatal(err)
 	}
 	// A two-hour-old call must fall outside the live tail's one-hour window.
@@ -135,7 +136,7 @@ func TestQueryHealthByFilterRoundTrip(t *testing.T) {
 		t.Fatalf("health calls: %+v", resp.Calls)
 	}
 	call := resp.Calls[0]
-	if call.Failed != true || call.TotalTokens != 9 || call.InputTokens != 6 || call.CacheReadTokens != 3 || call.Model != "m" {
+	if call.Failed != true || call.TotalTokens != 6 || call.InputTokens != 6 || call.CacheReadTokens != 3 || call.Model != "m" {
 		t.Fatalf("health call fields: %+v", call)
 	}
 	if call.Provider != "openai-compatibility" || call.ExecutorType != "openaicompatexecutor" {

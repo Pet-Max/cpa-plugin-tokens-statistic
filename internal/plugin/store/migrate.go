@@ -206,7 +206,7 @@ func migrateUsageSources(hours, requests *bolt.Bucket, version uint64) error {
 		return RequestDetail{Sequence: request.Sequence, Time: request.Time, Dimensions: request.Dimensions, Counters: request.Counters, Result: request.Result, LatencyNS: request.LatencyNS, TTFTNS: request.TTFTNS, GenerationNS: request.GenerationNS, TPS: request.TPS, CacheHit: request.CacheHit, EstimatedCost: request.EstimatedCost}
 	}
 
-	if version >= persistenceSchemaVersion {
+	if version >= 9 {
 		return nil
 	}
 	if hours != nil {
@@ -338,7 +338,7 @@ func migratePriceMetadata(meta *bolt.Bucket, version uint64) error {
 			return fmt.Errorf("decode model price last sync: %w", err)
 		}
 	}
-	if version >= persistenceSchemaVersion {
+	if version >= 9 {
 		return nil
 	}
 	encodedPrices, err := json.Marshal(prices)
@@ -365,6 +365,121 @@ func migratePriceMetadata(meta *bolt.Bucket, version uint64) error {
 	}
 	if err := meta.Put(modelPriceRevisionKey, encodeUint64(revision)); err != nil {
 		return err
+	}
+	return nil
+}
+
+// migrateCanonicalV10 upgrades schema v9 and earlier buckets in place without
+// modifying frozen Dimensions B+Tree JSON keys. Known protocols backfill
+// canonical non-overlapping counters; unknown legacy records without explicit
+// breakdown metadata are marked legacy_unknown rather than guessed.
+func migrateCanonicalV10(hours, requests *bolt.Bucket, version uint64) error {
+	if version >= 10 {
+		return nil
+	}
+	if hours != nil {
+		var hourKeys [][]byte
+		if err := hours.ForEach(func(key, value []byte) error {
+			if value == nil {
+				hourKeys = append(hourKeys, append([]byte(nil), key...))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, hourKey := range hourKeys {
+			hour := hours.Bucket(hourKey)
+			if hour == nil {
+				continue
+			}
+			type hourValueUpdate struct {
+				key   []byte
+				value []byte
+			}
+			var updates []hourValueUpdate
+			if err := hour.ForEach(func(key, value []byte) error {
+				if value == nil {
+					return nil
+				}
+				var dimensions Dimensions
+				if err := json.Unmarshal(key, &dimensions); err != nil {
+					return fmt.Errorf("decode dimensions for v10 migration: %w", err)
+				}
+				var counters Counters
+				if err := json.Unmarshal(value, &counters); err != nil {
+					return fmt.Errorf("decode counters for v10 migration: %w", err)
+				}
+				if counters.Requests == 0 || counters.CanonicalClassifiedRequests > 0 || counters.CanonicalUnclassifiedRequests > 0 {
+					return nil
+				}
+				if cacheKind, reasoningKind, known := ClassifyProtocol(dimensions); known {
+					canonical := canonicalForKnownHypothesis(Usage{Dimensions: dimensions, Counters: counters}, nil, counters, cacheKind, reasoningKind)
+					applyCanonicalToCounters(&counters, canonical)
+				} else {
+					counters.CanonicalUnclassifiedRequests = saturatingAdd(counters.CanonicalUnclassifiedRequests, counters.Requests)
+				}
+				encoded, err := json.Marshal(counters)
+				if err != nil {
+					return err
+				}
+				updates = append(updates, hourValueUpdate{key: append([]byte(nil), key...), value: encoded})
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, update := range updates {
+				if err := hour.Put(update.key, update.value); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if requests != nil {
+		type requestUpdate struct {
+			key   []byte
+			value []byte
+		}
+		var updates []requestUpdate
+		if err := requests.ForEach(func(key, value []byte) error {
+			if value == nil {
+				return nil
+			}
+			var item RequestDetail
+			if err := json.Unmarshal(value, &item); err != nil {
+				return fmt.Errorf("decode request for v10 migration: %w", err)
+			}
+			if item.Accounting != nil && item.Accounting.Status != "" {
+				return nil
+			}
+			if cacheKind, reasoningKind, known := ClassifyProtocol(item.Dimensions); known {
+				canonical := canonicalForKnownHypothesis(Usage{Dimensions: item.Dimensions, Counters: item.Counters}, nil, item.Counters, cacheKind, reasoningKind)
+				item.Accounting = &canonical
+				if canonical.Status == AccountingStatusClassified {
+					item.CacheHit = canonical.CacheReadTokens > 0
+				}
+			} else {
+				legacy := CanonicalUsage{
+					Status:             AccountingStatusLegacyUnknown,
+					Mode:               AccountingModeUnknown,
+					TotalTokens:        item.Counters.TotalTokens,
+					UnclassifiedTokens: item.Counters.TotalTokens,
+				}
+				item.Accounting = &legacy
+			}
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				return err
+			}
+			updates = append(updates, requestUpdate{key: append([]byte(nil), key...), value: encoded})
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, update := range updates {
+			if err := requests.Put(update.key, update.value); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

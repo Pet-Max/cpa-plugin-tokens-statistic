@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -45,6 +46,7 @@ func TestManagementRegistrationUsesDynamicPluginID(t *testing.T) {
 		{http.MethodGet, "/plugins/custom-id/stats/groups"},
 		{http.MethodGet, "/plugins/custom-id/stats/health"},
 		{http.MethodGet, "/plugins/custom-id/requests"},
+		{http.MethodGet, "/plugins/custom-id/export"},
 		{http.MethodGet, "/plugins/custom-id/costs"},
 		{http.MethodGet, "/plugins/custom-id/exchange-rate"},
 		{http.MethodGet, "/plugins/custom-id/prices"},
@@ -164,7 +166,18 @@ func TestCompactStatsResourcesShapePagingAndMethods(t *testing.T) {
 		t.Fatalf("split group_by response = %+v, payload=%+v", groupsResponse, groups)
 	}
 	groupQuery.Del("group_by")
-	for _, path := range []string{runtime.routes.statsInitialPath, runtime.routes.statsTrendPath, runtime.routes.statsGroupsPath} {
+	exported := call(http.MethodGet, runtime.routes.exportPath, url.Values{"range": {"24h"}, "source": {"cli"}, "sort": {"model"}, "direction": {"asc"}})
+	var snapshot store.ExportSnapshot
+	if exported.StatusCode != http.StatusOK || json.Unmarshal(exported.Body, &snapshot) != nil || len(snapshot.Requests) != 2 || len(snapshot.Groups) != 2 || snapshot.Groups[0].Model != "alpha" || exported.Headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("export response = %+v, payload=%+v", exported, snapshot)
+	}
+	for _, invalid := range []url.Values{{"scope": {"bogus"}}, {"range": {"custom"}}, {"sort": {"bogus"}}, {"direction": {"bogus"}}} {
+		response := call(http.MethodGet, runtime.routes.exportPath, invalid)
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid export options %v = %+v", invalid, response)
+		}
+	}
+	for _, path := range []string{runtime.routes.statsInitialPath, runtime.routes.statsTrendPath, runtime.routes.statsGroupsPath, runtime.routes.exportPath} {
 		response := call(http.MethodPost, path, nil)
 		if response.StatusCode != http.StatusMethodNotAllowed || response.Headers.Get("Allow") != http.MethodGet {
 			t.Fatalf("method restriction for %s = %+v", path, response)
@@ -191,7 +204,7 @@ func TestManagementStatsAndReset(t *testing.T) {
 		preferencesPath:  "/v0/management/plugins/test/preferences",
 	}}
 	defer runtime.shutdown()
-	if err := st.Record(store.Usage{Dimensions: store.Dimensions{Model: "m"}, RequestedAt: nowUTC(), Counters: store.Counters{Requests: 1, TotalTokens: 3}}); err != nil {
+	if err := st.Record(store.Usage{Dimensions: store.Dimensions{Model: "m"}, RequestedAt: nowUTC(), Counters: store.Counters{Requests: 1, InputTokens: 3, TotalTokens: 3}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -959,55 +972,46 @@ func TestSortGroupStatsEstimatedCostAndPriceSource(t *testing.T) {
 	}
 	newItems := func() []store.GroupStats {
 		return []store.GroupStats{
-			{Dimensions: store.Dimensions{Model: "m-a"}},
-			{Dimensions: store.Dimensions{Model: "m-b"}},
+			{Dimensions: store.Dimensions{Model: "m-a"}, PriceSources: []string{"models.dev"}, EstimatedCost: &store.CostAmounts{PricedRequests: 1, TotalUSD: 5}},
+			{Dimensions: store.Dimensions{Model: "m-b"}, PriceSources: []string{"manual"}, EstimatedCost: &store.CostAmounts{PricedRequests: 1, TotalUSD: 1}},
 			{Dimensions: store.Dimensions{Model: "m-c"}},
-			{Dimensions: store.Dimensions{Model: "m-d"}},
+			{Dimensions: store.Dimensions{Model: "m-d"}, EstimatedCost: &store.CostAmounts{PricedRequests: 1, TotalUSD: 5}},
 		}
 	}
-	costs := map[string]groupSortAux{
-		"m-a": {hasCost: true, totalUSD: 5},
-		"m-b": {hasCost: true, totalUSD: 1},
-		"m-d": {hasCost: true, totalUSD: 5},
-	}
 	items := newItems()
-	if err := sortGroupStats(items, "estimated_cost", "desc", costs); err != nil {
+	if err := sortGroupStats(items, "estimated_cost", "desc"); err != nil {
 		t.Fatalf("estimated_cost desc: %v", err)
 	}
 	if got, want := models(items), []string{"m-a", "m-d", "m-b", "m-c"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("estimated_cost desc order = %v, want %v", got, want)
 	}
 	items = newItems()
-	if err := sortGroupStats(items, "estimated_cost", "asc", costs); err != nil {
+	if err := sortGroupStats(items, "estimated_cost", "asc"); err != nil {
 		t.Fatalf("estimated_cost asc: %v", err)
 	}
 	if got, want := models(items), []string{"m-b", "m-a", "m-d", "m-c"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("estimated_cost asc order = %v, want %v", got, want)
 	}
 	items = newItems()
-	if err := sortGroupStats(items, "estimated_cost", "desc", nil); err != nil {
-		t.Fatalf("estimated_cost without aux must degrade gracefully: %v", err)
-	}
-	sources := map[string]groupSortAux{
-		"m-a": {priceSource: "models.dev"},
-		"m-b": {priceSource: "manual"},
+	if err := sortGroupStats(items, "estimated_cost", "desc"); err != nil {
+		t.Fatalf("estimated_cost must handle unpriced rows: %v", err)
 	}
 	items = newItems()
-	if err := sortGroupStats(items, "price_source", "asc", sources); err != nil {
+	if err := sortGroupStats(items, "price_source", "asc"); err != nil {
 		t.Fatalf("price_source asc: %v", err)
 	}
 	if got, want := models(items), []string{"m-c", "m-d", "m-b", "m-a"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("price_source asc order = %v, want %v", got, want)
 	}
 	items = newItems()
-	if err := sortGroupStats(items, "price_source", "desc", sources); err != nil {
+	if err := sortGroupStats(items, "price_source", "desc"); err != nil {
 		t.Fatalf("price_source desc: %v", err)
 	}
 	if got, want := models(items), []string{"m-a", "m-b", "m-c", "m-d"}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("price_source desc order = %v, want %v", got, want)
 	}
 	items = newItems()
-	if err := sortGroupStats(items, "not_a_column", "desc", nil); err == nil {
+	if err := sortGroupStats(items, "not_a_column", "desc"); err == nil {
 		t.Fatal("unknown sort key must be rejected")
 	}
 }
@@ -1241,5 +1245,192 @@ func TestManagementGroupsRespectsScopeModelFilter(t *testing.T) {
 	disjoint := callGroups(url.Values{"range": {"24h"}, "scope_model": {"alpha"}, "model": {"beta"}})
 	if disjoint.Total != 0 || len(disjoint.Items) != 0 {
 		t.Fatalf("disjoint scope_model+model must return empty page: %+v", disjoint)
+	}
+}
+
+func TestManagementSavePricesRevisionCASAndSpecialModelNames(t *testing.T) {
+	cfg := testConfig(t)
+	st, err := store.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &pluginRuntime{store: st, config: cfg, routes: registeredRoutes{
+		pluginID:   "test",
+		pricesPath: "/v0/management/plugins/test/prices",
+	}}
+	defer runtime.shutdown()
+
+	put := func(body string) pluginapi.ManagementResponse {
+		t.Helper()
+		raw, _ := json.Marshal(pluginapi.ManagementRequest{
+			Method:  http.MethodPut,
+			Path:    runtime.routes.pricesPath,
+			Headers: http.Header{"Content-Type": []string{"application/json"}},
+			Body:    []byte(body),
+		})
+		res, handleErr := runtime.handleManagement(raw)
+		if handleErr != nil {
+			t.Fatal(handleErr)
+		}
+		return res
+	}
+
+	first := put(`{"prices":{"m":{"input":1,"output":2}}}`)
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("initial save status=%d body=%s", first.StatusCode, first.Body)
+	}
+	second := put(`{"prices":{"m":{"input":1,"output":2},"added":{"input":3,"output":6}},"expected_revision":1}`)
+	if second.StatusCode != http.StatusOK {
+		t.Fatalf("second save status=%d body=%s", second.StatusCode, second.Body)
+	}
+	stale := put(`{"prices":{"m":{"input":9,"output":9}},"expected_revision":1}`)
+	if stale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale save status=%d, want 409 body=%s", stale.StatusCode, stale.Body)
+	}
+	missingRev := put(`{"prices":{"m":{"input":9,"output":9}}}`)
+	if missingRev.StatusCode != http.StatusConflict {
+		t.Fatalf("missing expected_revision after edits status=%d, want 409 body=%s", missingRev.StatusCode, missingRev.Body)
+	}
+	protoSave := put(`{"prices":{"__proto__":{"input":5,"output":10},"added":{"input":3,"output":6}},"expected_revision":2}`)
+	if protoSave.StatusCode != http.StatusOK || !strings.Contains(string(protoSave.Body), `"__proto__":{`) {
+		t.Fatalf("proto model save status=%d body=%s", protoSave.StatusCode, protoSave.Body)
+	}
+}
+
+func TestManagementGroupCostsConservationScopeAndDSTTimezones(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.RetentionDays = 365
+	cfg.SyncOnRecord = true
+	st, err := store.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &pluginRuntime{store: st, config: cfg, routes: registeredRoutes{
+		pluginID:         "test",
+		statsInitialPath: "/v0/management/plugins/test/stats/initial",
+		statsTrendPath:   "/v0/management/plugins/test/stats/trends",
+		statsGroupsPath:  "/v0/management/plugins/test/stats/groups",
+		statsHealthPath:  "/v0/management/plugins/test/stats/health",
+		costsPath:        "/v0/management/plugins/test/costs",
+		requestsPath:     "/v0/management/plugins/test/requests",
+	}}
+	defer runtime.shutdown()
+
+	if _, err := st.SavePriceBook(map[string]store.ModelPrice{
+		"gpt-5": {
+			Input: 2, Output: 10, CacheRead: 0.5, Source: store.PriceSourceManual,
+			ServiceTiers: map[string]store.ServiceTierPrice{
+				"priority": {Input: 4, Output: 20, CacheRead: 1},
+			},
+		},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// DST fall-back day in America/New_York (2026-11-01):
+	// Record 1 at 01:30 EDT (-04:00 -> 05:30Z), Record 2 at 01:30 EST (-05:00 -> 06:30Z) — same wall hour, distinct UTC instants!
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tEDT := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC) // 01:30 EDT (first 01:xx)
+	tEST := time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC) // 01:30 EST (second 01:xx)
+	tPrewarm := time.Date(2026, 11, 1, 7, 0, 0, 0, time.UTC)
+
+	records := []string{
+		`{"Provider":"openai","Model":"gpt-5","ServiceTier":"standard","Generate":true,"RequestedAt":"` + tEDT.Format(time.RFC3339) + `","Detail":{"InputTokens":10000,"OutputTokens":1000,"TotalTokens":11000}}`,
+		`{"Provider":"azure","Model":"gpt-5","ServiceTier":"priority","Generate":true,"RequestedAt":"` + tEST.Format(time.RFC3339) + `","Detail":{"InputTokens":10000,"OutputTokens":1000,"TotalTokens":11000}}`,
+		`{"Provider":"anthropic","ExecutorType":"claude","Model":"gpt-5","Generate":false,"Operation":"prewarm","RequestedAt":"` + tPrewarm.Format(time.RFC3339) + `","Detail":{"InputTokens":50000,"OutputTokens":0,"TotalTokens":50000}}`,
+	}
+	for _, raw := range records {
+		if _, err := runtime.handleUsage([]byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	call := func(path string, query url.Values) pluginapi.ManagementResponse {
+		t.Helper()
+		raw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodGet, Path: path, Query: query})
+		res, callErr := runtime.handleManagement(raw)
+		if callErr != nil {
+			t.Fatal(callErr)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s -> %d: %s", path, res.StatusCode, res.Body)
+		}
+		return res
+	}
+
+	baseStart := time.Date(2026, 11, 1, 0, 0, 0, 0, nyLoc).UTC().Format(time.RFC3339)
+	baseEnd := time.Date(2026, 11, 2, 0, 0, 0, 0, nyLoc).UTC().Format(time.RFC3339)
+
+	// 1. Groups sorted by estimated_cost desc across same model with limit=1 must return the priority group first & conserve sum with /stats/costs.
+	topGroupRes := call(runtime.routes.statsGroupsPath, url.Values{
+		"range": {"custom"}, "start": {baseStart}, "end": {baseEnd},
+		"group_by": {"model,provider,service_tier"}, "sort": {"estimated_cost"}, "direction": {"desc"}, "limit": {"1"}, "scope": {"generate"},
+	})
+	var topGroup store.GroupStatsPage
+	if err := json.Unmarshal(topGroupRes.Body, &topGroup); err != nil {
+		t.Fatal(err)
+	}
+	if topGroup.Total != 2 || len(topGroup.Items) != 1 || topGroup.Items[0].Provider != "azure" || topGroup.Items[0].EstimatedCost == nil {
+		t.Fatalf("top estimated_cost group = %+v", topGroup)
+	}
+
+	allGroupsRes := call(runtime.routes.statsGroupsPath, url.Values{
+		"range": {"custom"}, "start": {baseStart}, "end": {baseEnd},
+		"group_by": {"model,provider,service_tier"}, "scope": {"generate"},
+	})
+	var allGroups store.GroupStatsPage
+	_ = json.Unmarshal(allGroupsRes.Body, &allGroups)
+	var groupSum float64
+	for _, g := range allGroups.Items {
+		if g.EstimatedCost != nil {
+			groupSum += g.EstimatedCost.TotalUSD
+		}
+	}
+
+	costsRes := call(runtime.routes.costsPath, url.Values{"range": {"custom"}, "start": {baseStart}, "end": {baseEnd}, "scope": {"generate"}})
+	var costs store.CostResponse
+	_ = json.Unmarshal(costsRes.Body, &costs)
+	if math.Abs(groupSum-costs.Summary.TotalUSD) > 1e-12 || costs.Summary.Requests != 2 {
+		t.Fatalf("group cost sum=%v != costs summary=%v (reqs=%d)", groupSum, costs.Summary.TotalUSD, costs.Summary.Requests)
+	}
+
+	// 2. scope=non_generate isolates prewarm with non-zero cost (50k * 2/1M = $0.10), while scope=all includes all 3.
+	prewarmCostsRes := call(runtime.routes.costsPath, url.Values{"range": {"custom"}, "start": {baseStart}, "end": {baseEnd}, "scope": {"non_generate"}})
+	var prewarmCosts store.CostResponse
+	_ = json.Unmarshal(prewarmCostsRes.Body, &prewarmCosts)
+	if prewarmCosts.Summary.Requests != 1 || math.Abs(prewarmCosts.Summary.TotalUSD-0.10) > 1e-12 {
+		t.Fatalf("prewarm cost = %+v, want 1 req and $0.10", prewarmCosts.Summary)
+	}
+
+	// 3. IANA DST day + hour bucketing preserves BOTH fall-back hours separately and merges them into 1 local 25h calendar day.
+	trendDayRes := call(runtime.routes.statsTrendPath, url.Values{
+		"range": {"custom"}, "start": {baseStart}, "end": {baseEnd}, "granularity": {"day"}, "tz_name": {"America/New_York"}, "scope": {"all"},
+	})
+	var trendDay store.StatsTrendResponse
+	_ = json.Unmarshal(trendDayRes.Body, &trendDay)
+	if len(trendDay.ModelSeries) != 1 || trendDay.ModelSeries[0].BucketStart != baseStart || trendDay.ModelSeries[0].BucketEnd != baseEnd || trendDay.ModelSeries[0].Requests != 3 {
+		t.Fatalf("DST 25h day trend = %+v (want 1 day [%s..%s] with 3 reqs)", trendDay.ModelSeries, baseStart, baseEnd)
+	}
+
+	trendHourRes := call(runtime.routes.statsTrendPath, url.Values{
+		"range": {"custom"}, "start": {baseStart}, "end": {baseEnd}, "granularity": {"hour"}, "tz_name": {"America/New_York"}, "scope": {"all"},
+	})
+	var trendHour store.StatsTrendResponse
+	_ = json.Unmarshal(trendHourRes.Body, &trendHour)
+	if len(trendHour.ModelSeries) != 3 {
+		t.Fatalf("DST fall-back repeated 01:xx hours must not collide: %+v", trendHour.ModelSeries)
+	}
+
+	// 4. Asia/Kolkata (+05:30) half-hour offset trend alignment
+	istRes := call(runtime.routes.statsTrendPath, url.Values{
+		"range": {"custom"}, "start": {baseStart}, "end": {baseEnd}, "granularity": {"hour"}, "tz_name": {"Asia/Kolkata"}, "scope": {"generate"},
+	})
+	var istTrend store.StatsTrendResponse
+	_ = json.Unmarshal(istRes.Body, &istTrend)
+	if len(istTrend.ModelSeries) != 2 || !strings.HasSuffix(istTrend.ModelSeries[0].BucketStart, ":30:00Z") {
+		t.Fatalf("Asia/Kolkata half-hour bucket = %+v", istTrend.ModelSeries)
 	}
 }

@@ -1621,4 +1621,250 @@ func TestQueryRequestsRecalculatesStoredSeparateReasoningTPS(t *testing.T) {
 	}
 }
 
+func TestRecoverInterruptedRestorePromotesValidRollbackOverCorruptLive(t *testing.T) {
+	cfg := testConfig(t)
+	st, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Record(Usage{
+		RequestedAt: time.Now().UTC(),
+		Dimensions:  Dimensions{Model: "rollback-survivor", Source: "cli"},
+		Counters:    Counters{Requests: 1, TotalTokens: 42},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rollbackPath := cfg.DataPath + ".rollback"
+	if err := os.Rename(cfg.DataPath, rollbackPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.DataPath, []byte("corrupt-nonempty-bolt-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open over corrupt live + valid rollback failed: %v", err)
+	}
+	defer recovered.Close()
+
+	stats, err := recovered.Query("retention")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Summary.TotalTokens != 42 {
+		t.Fatalf("recovered tokens = %d, want 42", stats.Summary.TotalTokens)
+	}
+	if _, statErr := os.Stat(cfg.DataPath + ".corrupt"); statErr != nil {
+		t.Fatalf("expected corrupt live copy quarantined: %v", statErr)
+	}
+}
+
+func writeSyntheticV9DB(t *testing.T, path string, now time.Time) [][]byte {
+	t.Helper()
+	db, err := bolt.Open(path, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	type entry struct {
+		dim      Dimensions
+		counters Counters
+	}
+	entries := []entry{
+		{
+			dim:      Dimensions{Provider: "openai", Model: "gpt-5", Source: "https://api.openai.com/v1"},
+			counters: Counters{Requests: 1, InputTokens: 100, CacheReadTokens: 40, OutputTokens: 30, ReasoningTokens: 10, TotalTokens: 130},
+		},
+		{
+			dim:      Dimensions{Provider: "claude", Model: "claude-sonnet-4", Source: "https://api.anthropic.com"},
+			counters: Counters{Requests: 1, InputTokens: 100, CacheReadTokens: 30, CacheCreationTokens: 20, OutputTokens: 50, TotalTokens: 200},
+		},
+		{
+			dim:      Dimensions{Provider: "mystery-vendor", Model: "mystery-m1", Source: "custom"},
+			counters: Counters{Requests: 1, InputTokens: 100, CacheReadTokens: 20, OutputTokens: 50, TotalTokens: 170},
+		},
+	}
+
+	var hourKeyBytes [][]byte
+	if err := db.Update(func(tx *bolt.Tx) error {
+		meta, err := tx.CreateBucket(metaBucket)
+		if err != nil {
+			return err
+		}
+		if err := meta.Put(schemaKey, encodeUint64(9)); err != nil {
+			return err
+		}
+		if err := meta.Put(sinceKey, encodeInt64(now.Add(-time.Hour).UnixNano())); err != nil {
+			return err
+		}
+		if err := meta.Put(requestSequenceKey, encodeUint64(uint64(len(entries)))); err != nil {
+			return err
+		}
+		hours, err := tx.CreateBucket(hoursBucket)
+		if err != nil {
+			return err
+		}
+		hour, err := hours.CreateBucket(encodeInt64(now.Truncate(time.Minute).Unix()))
+		if err != nil {
+			return err
+		}
+		requests, err := tx.CreateBucket(requestsBucket)
+		if err != nil {
+			return err
+		}
+		for i, e := range entries {
+			k, err := json.Marshal(e.dim)
+			if err != nil {
+				return err
+			}
+			v, err := json.Marshal(e.counters)
+			if err != nil {
+				return err
+			}
+			if err := hour.Put(k, v); err != nil {
+				return err
+			}
+			hourKeyBytes = append(hourKeyBytes, append([]byte(nil), k...))
+			reqVal, err := json.Marshal(RequestDetail{
+				Sequence:   uint64(i + 1),
+				Time:       now.Add(time.Duration(i) * time.Second),
+				Dimensions: e.dim,
+				Counters:   e.counters,
+				Result:     "成功",
+			})
+			if err != nil {
+				return err
+			}
+			if err := requests.Put(encodeRequestKey(now.Add(time.Duration(i)*time.Second).UnixNano(), uint64(i+1)), reqVal); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return hourKeyBytes
+}
+
+func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngrade(t *testing.T) {
+	now := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Minute)
+	cfg := testConfig(t)
+	origKeys := writeSyntheticV9DB(t, cfg.DataPath, now)
+
+	// Verify frozen Dimensions keys and v9->v10 migration on Open.
+	st, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open v9 DB failed: %v", err)
+	}
+	page, err := st.QueryRequests("retention", 0, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 3 {
+		t.Fatalf("requests = %d, want 3", len(page.Items))
+	}
+	byProvider := make(map[string]RequestDetail, len(page.Items))
+	for _, it := range page.Items {
+		byProvider[it.Provider] = it
+	}
+	if byProvider["openai"].Accounting == nil || byProvider["openai"].Accounting.Status != AccountingStatusClassified ||
+		byProvider["openai"].Accounting.UncachedInputTokens != 60 {
+		t.Fatalf("migrated openai accounting = %+v", byProvider["openai"].Accounting)
+	}
+	if byProvider["claude"].Accounting == nil || byProvider["claude"].Accounting.Status != AccountingStatusClassified ||
+		byProvider["claude"].Accounting.InputTotalTokens != 150 {
+		t.Fatalf("migrated claude accounting = %+v", byProvider["claude"].Accounting)
+	}
+	if byProvider["mystery-vendor"].Accounting == nil || byProvider["mystery-vendor"].Accounting.Status != AccountingStatusLegacyUnknown {
+		t.Fatalf("migrated mystery-vendor accounting = %+v, want legacy_unknown", byProvider["mystery-vendor"].Accounting)
+	}
+
+	// Verify health / cache rate includes openai+claude (40+30=70 / 100+150=250) and excludes mystery-vendor.
+	health, err := st.QueryHealthByFilter(Filter{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rateNum, rateDen uint64
+	for _, pt := range health.Day {
+		rateNum += pt.CacheRateNumerator
+		rateDen += pt.CacheRateDenominator
+	}
+	if rateNum != 70 || rateDen != 250 {
+		t.Fatalf("migrated health cache rate = %d/%d, want 70/250", rateNum, rateDen)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify BoltDB schema is 10 and hours B+Tree keys remain byte-for-byte identical.
+	db, err := bolt.Open(cfg.DataPath, 0o600, &bolt.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *bolt.Tx) error {
+		if ver := decodeUint64(tx.Bucket(metaBucket).Get(schemaKey)); ver != 10 {
+			return fmt.Errorf("schema_version = %d, want 10", ver)
+		}
+		hour := tx.Bucket(hoursBucket).Bucket(encodeInt64(now.Unix()))
+		if hour == nil {
+			return errors.New("missing hour bucket")
+		}
+		for _, wantKey := range origKeys {
+			if val := hour.Get(wantKey); val == nil {
+				return fmt.Errorf("frozen Dimensions key mutated/missing: %s", wantKey)
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	// Verify restoring a v9 backup bytes migrates smoothly to v10.
+	v9BackupPath := filepath.Join(t.TempDir(), "v9-backup.db")
+	writeSyntheticV9DB(t, v9BackupPath, now)
+	v9Bytes, err := os.ReadFile(v9BackupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgRestore := testConfig(t)
+	st2, err := Open(cfgRestore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.RestoreBackup(v9Bytes); err != nil {
+		t.Fatalf("RestoreBackup(v9) failed: %v", err)
+	}
+	page2, err := st2.QueryRequests("retention", 0, 100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Items) != 3 {
+		t.Fatalf("restored v9 requests = %d, want 3", len(page2.Items))
+	}
+	_ = st2.Close()
+
+	// Verify future schema version > 10 fails closed rather than opening/downgrading.
+	futureDB, err := bolt.Open(cfgRestore.DataPath, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := futureDB.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(metaBucket).Put(schemaKey, encodeUint64(persistenceSchemaVersion+1))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = futureDB.Close()
+	if _, err := Open(cfgRestore); err == nil {
+		t.Fatal("expected error opening future schema version DB")
+	}
+}
+
 func nowUTC() time.Time { return time.Now().UTC() }

@@ -1,5 +1,5 @@
 import { chromium } from 'playwright-core';
-import { readDashboardFile, startDashboardServer, authenticate, defaultFixtures } from './helpers.mjs';
+import { readDashboardFile, startDashboardServer, authenticate, defaultFixtures, installExportCapture } from './helpers.mjs';
 
 const [htmlPath, chromePath] = process.argv.slice(2);
 if (!htmlPath || !chromePath) {
@@ -171,6 +171,18 @@ const host = startDashboardServer({
         api_key_ref: 'g1:ab',
         api_key: '',
         api_key_status: 'available',
+        estimated_cost: {
+          requests: currentPoints.reduce((s, p) => s + p.requests, 0),
+          priced_requests: currentPoints.reduce((s, p) => s + p.requests, 0),
+          unpriced_requests: 0,
+          coverage: 'complete',
+          input_usd: 0.003,
+          output_usd: 0.003,
+          cache_read_usd: 0,
+          cache_creation_usd: 0.001875,
+          total_usd: 0.007875,
+        },
+        price_sources: ['manual'],
       }];
       if (includeUntitledModel) {
         items.push({
@@ -194,6 +206,18 @@ const host = startDashboardServer({
           api_key_ref: 'g1:ab',
           api_key: '',
           api_key_status: 'available',
+          estimated_cost: {
+            requests: 3,
+            priced_requests: 3,
+            unpriced_requests: 0,
+            coverage: 'complete',
+            input_usd: 0.001,
+            output_usd: 0.001,
+            cache_read_usd: 0,
+            cache_creation_usd: 0,
+            total_usd: 0.002,
+          },
+          price_sources: ['manual'],
         });
       }
       const activeModel = scopeModel || localModel;
@@ -269,6 +293,7 @@ const browser = await chromium.launch({ executablePath: chromePath, headless: tr
 
 try {
   const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'UTC', viewport: { width: 1280, height: 900 } });
+  installExportCapture(context);
   const page = await context.newPage();
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(String(error)));
@@ -368,8 +393,22 @@ try {
       tokenPathCount: tokenPaths.length,
     };
   });
-  if (geometry.tokenPathCount !== 2) {
+  const tokenPathCount = geometry.tokenPathCount;
+  if (tokenPathCount !== 2) {
     throw new Error(`expected 2 disconnected segments across 4h gap, got ${geometry.tokenPathCount}: ${JSON.stringify(geometry)}`);
+  }
+  const denseSymbolCheck = await page.evaluate(() => {
+    const circles = Array.from(document.querySelectorAll('#analysisPlot circle.analysis-symbol'));
+    const byStroke = {};
+    for (const c of circles) {
+      const s = c.getAttribute('stroke') || '';
+      byStroke[s] = (byStroke[s] || 0) + 1;
+    }
+    return { total: circles.length, byStroke, radii: Array.from(new Set(circles.map((c) => c.getAttribute('r')))) };
+  });
+  // In dense 1440-minute mode (slot < 18), only the isolated single-point segment (10:01Z) gets 1 hollow dot per visible line metric (4 metrics: latency, successRate, cacheRate, totalTokens); the 2-point contiguous segment (14:01Z-14:02Z) gets 0 dots.
+  if (denseSymbolCheck.total !== 4 || denseSymbolCheck.radii.join(',') !== '3' || Object.values(denseSymbolCheck.byStroke).some((n) => n !== 1)) {
+    throw new Error(`dense 1440-minute chart must draw 1 hollow r=3 symbol per isolated segment and 0 on contiguous segments: ${JSON.stringify(denseSymbolCheck)}`);
   }
   if (geometry.gridX2 !== geometry.latAxisX1) {
     throw new Error(`latency axis x1 must equal grid x2: ${JSON.stringify(geometry)}`);
@@ -498,6 +537,423 @@ try {
   const healthHiddenAfterReload = await page.locator('#healthPanel').evaluate((el) => el.hidden);
   if (!healthHiddenAfterReload) {
     throw new Error('#healthPanel did not remain hidden after reload');
+  }
+
+  // Unified hollow symbols (r=3, stroke-width=1.8): check 24h distribution with gap + 0% value + null cacheRate,
+  // theme-reactive fill, flat DOM layering (bars -> all paths incl. halos -> circles), max-reserved-width slot threshold,
+  // extreme-point hover/focus hit expansion, hidden-panel / mobile PNG exports, and Canvas 76/77 boundary.
+  const makeHourly = (iso, req, failed, cacheNum, cacheDen) => ({
+    ...claudePointMinute601,
+    hour: iso,
+    requests: req,
+    failed_requests: failed,
+    input_tokens: cacheDen,
+    cache_read_tokens: cacheNum,
+    cache_creation_tokens: 0,
+    cached_tokens: cacheNum,
+    total_tokens: cacheDen + 200,
+    cache_rate_numerator: cacheNum,
+    cache_rate_denominator: cacheDen,
+  });
+  const screenshotLike24 = [
+    makeHourly('2026-08-23T10:00:00Z', 37, 0, 960, 1000),
+    makeHourly('2026-08-23T11:00:00Z', 1, 0, 150, 1000),
+    makeHourly('2026-08-23T12:00:00Z', 55, 0, 980, 1000),
+    makeHourly('2026-08-23T13:00:00Z', 20, 0, 930, 1000),
+    makeHourly('2026-08-23T14:00:00Z', 57, 2, 980, 1000),
+    makeHourly('2026-08-23T15:00:00Z', 3, 0, 720, 1000),
+    makeHourly('2026-08-23T16:00:00Z', 70, 0, 950, 1000),
+    makeHourly('2026-08-23T17:00:00Z', 12, 0, 870, 1000),
+    makeHourly('2026-08-23T18:00:00Z', 55, 0, 970, 1000),
+    makeHourly('2026-08-23T20:00:00Z', 26, 0, 940, 1000),
+    makeHourly('2026-08-23T21:00:00Z', 23, 0, 940, 1000),
+    makeHourly('2026-08-23T22:00:00Z', 57, 8, 960, 1000),
+    makeHourly('2026-08-23T23:00:00Z', 1, 0, 0, 1000),
+  ];
+  const expected24ActiveBuckets = [10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23];
+  const expected24Pairs = [
+    ...expected24ActiveBuckets.map((b) => `rgb(103, 194, 58)@${b}`),
+    ...expected24ActiveBuckets.map((b) => `rgb(212, 91, 157)@${b}`),
+  ];
+
+  currentPoints = screenshotLike24;
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.locator('#rangeButton').click();
+  await page.locator('[data-range-preset="last_7_days"]').click();
+  await page.locator('[data-date="2026-08-23"]').click();
+  await page.locator('[data-date="2026-08-23"]').click();
+  await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+    page.locator('#confirmDateRange').click(),
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll('#analysisHitLayer .bar-hit').length === 24 && document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 26, undefined, { timeout: 5000 });
+
+  // Verify flat DOM layering (including non-percent halo <path> elements when totalTokens is enabled), expected bucket pairs, and 3-theme fills.
+  await page.locator('.series-key-button[data-series="totalTokens"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 39, undefined, { timeout: 5000 });
+  const hollowLayeringWithHalo = await page.evaluate(() => {
+    const group = document.querySelector('#analysisPlot > g[clip-path]');
+    const children = Array.from(group.children);
+    const barIdx = children.map((el, i) => (el.classList.contains('analysis-bar') ? i : -1)).filter((i) => i >= 0);
+    const allPathIdx = children.map((el, i) => (el.tagName === 'path' ? i : -1)).filter((i) => i >= 0);
+    const circleIdx = children.map((el, i) => (el.tagName === 'circle' && el.classList.contains('analysis-symbol') ? i : -1)).filter((i) => i >= 0);
+    return {
+      bars: barIdx.length,
+      allPaths: allPathIdx.length,
+      circles: circleIdx.length,
+      barsBeforeAllPaths: barIdx.length > 0 && allPathIdx.length > 0 && Math.max(...barIdx) < Math.min(...allPathIdx),
+      allPathsBeforeCircles: allPathIdx.length > 0 && circleIdx.length > 0 && Math.max(...allPathIdx) < Math.min(...circleIdx),
+    };
+  });
+  if (
+    hollowLayeringWithHalo.bars !== 13 ||
+    hollowLayeringWithHalo.allPaths !== 8 ||
+    hollowLayeringWithHalo.circles !== 39 ||
+    !hollowLayeringWithHalo.barsBeforeAllPaths ||
+    !hollowLayeringWithHalo.allPathsBeforeCircles
+  ) {
+    throw new Error(`unexpected flat layering with halo paths: ${JSON.stringify(hollowLayeringWithHalo)}`);
+  }
+  await page.locator('.series-key-button[data-series="totalTokens"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 26, undefined, { timeout: 5000 });
+
+  const hollow24 = await page.evaluate(() => {
+    const clip = document.querySelector('#analysisClip rect');
+    const left = Number(clip.getAttribute('x'));
+    const slot = Number(clip.getAttribute('width')) / 24;
+    const group = document.querySelector('#analysisPlot > g[clip-path]');
+    const children = Array.from(group.children);
+    const barIdx = children.map((el, i) => (el.classList.contains('analysis-bar') ? i : -1)).filter((i) => i >= 0);
+    const pathIdx = children.map((el, i) => (el.tagName === 'path' ? i : -1)).filter((i) => i >= 0);
+    const circleIdx = children.map((el, i) => (el.tagName === 'circle' && el.classList.contains('analysis-symbol') ? i : -1)).filter((i) => i >= 0);
+    const circles = circleIdx.map((i) => children[i]);
+    const sampleStyle = (el) => {
+      const cs = getComputedStyle(el);
+      return { r: el.getAttribute('r'), sw: cs.strokeWidth, pe: cs.pointerEvents, fill: cs.fill, stroke: cs.stroke, inline: el.getAttribute('style') || '' };
+    };
+    const svgPairs = circles.map((el) => `${getComputedStyle(el).stroke}@${Math.round((Number(el.getAttribute('cx')) - left) / slot - 0.5)}`);
+    const prevTheme = document.documentElement.getAttribute('data-theme');
+    const rootThemes = {};
+    for (const [name, attr, expected] of [['warm', '', 'rgb(255, 253, 249)'], ['white', 'white', 'rgb(255, 255, 255)'], ['dark', 'dark', 'rgb(29, 27, 24)']]) {
+      if (attr) document.documentElement.setAttribute('data-theme', attr);
+      else document.documentElement.removeAttribute('data-theme');
+      rootThemes[name] = { expected, circleFill: getComputedStyle(circles[0]).fill };
+    }
+    if (prevTheme === null) document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', prevTheme);
+    return {
+      bars: barIdx.length,
+      paths: pathIdx.length,
+      count: circles.length,
+      barsBeforePaths: barIdx.length > 0 && pathIdx.length > 0 && Math.max(...barIdx) < Math.min(...pathIdx),
+      pathsBeforeCircles: pathIdx.length > 0 && circleIdx.length > 0 && Math.max(...pathIdx) < Math.min(...circleIdx),
+      svgPairs,
+      styles: circles.map(sampleStyle),
+      rootThemes,
+    };
+  });
+  if (hollow24.bars !== 13 || hollow24.paths !== 4 || hollow24.count !== 26 || !hollow24.barsBeforePaths || !hollow24.pathsBeforeCircles) {
+    throw new Error(`24h hollow symbol count or layering mismatch: ${JSON.stringify({ bars: hollow24.bars, paths: hollow24.paths, count: hollow24.count, barsBeforePaths: hollow24.barsBeforePaths, pathsBeforeCircles: hollow24.pathsBeforeCircles })}`);
+  }
+  if (JSON.stringify(hollow24.svgPairs) !== JSON.stringify(expected24Pairs)) {
+    throw new Error(`24h SVG symbol bucket pairs mismatch:\nactual:   ${JSON.stringify(hollow24.svgPairs)}\nexpected: ${JSON.stringify(expected24Pairs)}`);
+  }
+  if (hollow24.styles.some((s) => s.r !== '3' || s.sw !== '1.8px' || s.pe !== 'none' || s.inline !== '')) {
+    throw new Error(`unexpected hollow symbol geometry/style: ${JSON.stringify(hollow24.styles.slice(0, 4))}`);
+  }
+  for (const [themeName, pair] of Object.entries(hollow24.rootThemes)) {
+    if (pair.circleFill !== pair.expected) {
+      throw new Error(`hollow symbol fill did not match --bg-primary on theme ${themeName}: ${JSON.stringify(pair)}`);
+    }
+  }
+
+  // Extreme-point hover (100% top rim/center/inside & 0% bottom inside/center/rim) and keyboard focus on expanded .bar-hit.
+  await page.locator('.analysis-panel').scrollIntoViewIfNeeded();
+  const extremeBoxes = await page.evaluate(() => {
+    const circles = Array.from(document.querySelectorAll('#analysisPlot circle.analysis-symbol'));
+    const top100 = circles[0].getBoundingClientRect();
+    const bot0 = circles[circles.length - 1].getBoundingClientRect();
+    return {
+      top100: { x: top100.left + top100.width / 2, y: top100.top + top100.height / 2 },
+      bot0: { x: bot0.left + bot0.width / 2, y: bot0.top + bot0.height / 2 },
+    };
+  });
+  for (const [label, pt, dys, expectedText] of [
+    ['100%', extremeBoxes.top100, [-3, 0, 2], '10:00'],
+    ['0%', extremeBoxes.bot0, [-2, 0, 3], '23:00'],
+  ]) {
+    for (const dy of dys) {
+      await page.mouse.move(4, 4);
+      await page.mouse.move(pt.x, pt.y + dy);
+      const tip = await page.evaluate(() => ({
+        visible: document.getElementById('tooltip').classList.contains('visible'),
+        title: document.querySelector('#tooltip .tooltip-title')?.textContent || '',
+      }));
+      if (!tip.visible || !tip.title.includes(expectedText)) {
+        throw new Error(`extreme ${label} symbol hover failed at dy=${dy}: ${JSON.stringify(tip)}`);
+      }
+    }
+  }
+  await page.mouse.move(4, 4);
+  await page.locator('#analysisHitLayer .bar-hit[data-index="23"]').focus();
+  const focusTip = await page.evaluate(() => ({
+    visible: document.getElementById('tooltip').classList.contains('visible'),
+    title: document.querySelector('#tooltip .tooltip-title')?.textContent || '',
+  }));
+  if (!focusTip.visible || !focusTip.title.includes('23:00')) {
+    throw new Error(`keyboard focus on expanded .bar-hit failed for 23:00: ${JSON.stringify(focusTip)}`);
+  }
+  await page.locator('#analysisHitLayer .bar-hit[data-index="23"]').blur();
+
+  // Scoped, per-context Canvas PNG export capture (WeakMap keyed by context on the 1600x1132 export canvas,
+  // reset on beginPath, decoded via createImageBitmap, and restored in finally) + cross-canvas isolation self-check.
+  const capturePngExport = async () => {
+    const beforeCount = await page.evaluate(() => window.__exports.length);
+    await page.evaluate(() => {
+      const proto = CanvasRenderingContext2D.prototype;
+      const orig = { beginPath: proto.beginPath, arc: proto.arc, fill: proto.fill, stroke: proto.stroke };
+      const pendingByCtx = new WeakMap();
+      const ops = [];
+      const isExportCtx = (ctx) => Boolean(ctx && ctx.canvas && ctx.canvas.width === 1600 && ctx.canvas.height === 1132);
+      proto.beginPath = function (...args) {
+        pendingByCtx.delete(this);
+        return orig.beginPath.apply(this, args);
+      };
+      proto.arc = function (x, y, r, s, e, ccw) {
+        if (isExportCtx(this) && r === 3 && Math.abs(e - Math.PI * 2) < 0.01) {
+          pendingByCtx.set(this, { x, y, r, lineWidth: this.lineWidth, dash: this.getLineDash().slice(), fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, seq: [] });
+        } else {
+          pendingByCtx.delete(this);
+        }
+        return orig.arc.call(this, x, y, r, s, e, ccw);
+      };
+      proto.fill = function (...args) {
+        if (isExportCtx(this)) {
+          const entry = pendingByCtx.get(this);
+          if (entry) entry.seq.push('fill');
+        }
+        return orig.fill.apply(this, args);
+      };
+      proto.stroke = function (...args) {
+        if (isExportCtx(this)) {
+          const entry = pendingByCtx.get(this);
+          if (entry) {
+            entry.seq.push('stroke');
+            ops.push({ type: 'symbol', ...entry });
+            pendingByCtx.delete(this);
+          } else {
+            ops.push({ type: 'stroke', dash: this.getLineDash().slice() });
+          }
+        }
+        return orig.stroke.apply(this, args);
+      };
+      // Cross-canvas isolation check: arc on canvasA + fill/stroke on canvasB must NOT record a symbol.
+      const ca = document.createElement('canvas'); ca.width = 1600; ca.height = 1132;
+      const cb = document.createElement('canvas'); cb.width = 1600; cb.height = 1132;
+      ca.getContext('2d').arc(50, 50, 3, 0, Math.PI * 2);
+      cb.getContext('2d').fill();
+      cb.getContext('2d').stroke();
+      const leakedOps = ops.filter((op) => op.type === 'symbol').length;
+      ops.length = 0;
+      window.__pngTracer = { orig, ops, leakedOps };
+    });
+    try {
+      await page.locator('#exportButton').click();
+      await page.locator('#exportMenu').waitFor({ state: 'visible' });
+      await page.locator('#exportPNG').click();
+      await page.waitForFunction(
+        (prev) => window.__exports.length > prev && Boolean(window.__exports[prev].name),
+        beforeCount,
+        { timeout: 5000 },
+      );
+      return await page.evaluate(async (idx) => {
+        const exp = window.__exports[idx];
+        const bmp = await createImageBitmap(exp.blob);
+        const dims = { width: bmp.width, height: bmp.height };
+        bmp.close();
+        return {
+          name: exp.name,
+          type: exp.type,
+          size: exp.size,
+          dims,
+          leakedOps: window.__pngTracer.leakedOps,
+          ops: window.__pngTracer.ops.slice(),
+        };
+      }, beforeCount);
+    } finally {
+      await page.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype;
+        if (window.__pngTracer?.orig) Object.assign(proto, window.__pngTracer.orig);
+        delete window.__pngTracer;
+      });
+    }
+  };
+
+  const toPngPairs = (syms, bucketCount) => page.evaluate(([list, n]) => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    const norm = (val) => { ctx.strokeStyle = val; return ctx.strokeStyle; };
+    const rootStyle = getComputedStyle(document.documentElement);
+    const okHex = norm(rootStyle.getPropertyValue('--metric-success').trim());
+    const caHex = norm(rootStyle.getPropertyValue('--metric-cache-rate').trim());
+    const slot = 1380 / n;
+    return list.map((s) => {
+      const idx = Math.round((s.x - 116) / slot - 0.5);
+      const rgb = norm(s.strokeStyle) === okHex ? 'rgb(103, 194, 58)' : (norm(s.strokeStyle) === caHex ? 'rgb(212, 91, 157)' : s.strokeStyle);
+      return `${rgb}@${idx}`;
+    });
+  }, [syms, bucketCount]);
+
+  const sparseExport = await capturePngExport();
+  if (sparseExport.leakedOps !== 0 || sparseExport.type !== 'image/png' || sparseExport.dims.width !== 1600 || sparseExport.dims.height !== 1132) {
+    throw new Error(`unexpected PNG export metadata or tracer leak: ${JSON.stringify({ leakedOps: sparseExport.leakedOps, type: sparseExport.type, dims: sparseExport.dims })}`);
+  }
+  const sparseSyms = sparseExport.ops.filter((op) => op.type === 'symbol');
+  const lastLineStrokeIdx = sparseExport.ops.map((op, i) => (op.type === 'stroke' ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+  const firstSymIdx = sparseExport.ops.findIndex((op) => op.type === 'symbol');
+  if (
+    sparseSyms.length !== 26 ||
+    lastLineStrokeIdx < 0 ||
+    firstSymIdx <= lastLineStrokeIdx ||
+    sparseSyms.some((s) => Math.abs(s.lineWidth - 1.8) > 0.001 || s.dash.length !== 0 || s.seq.join(',') !== 'fill,stroke')
+  ) {
+    throw new Error(`sparse PNG export symbol mismatch: count=${sparseSyms.length} firstSym=${firstSymIdx} lastLine=${lastLineStrokeIdx} sample=${JSON.stringify(sparseSyms[0])}`);
+  }
+  const sparsePngPairs = await toPngPairs(sparseSyms, 24);
+  if (JSON.stringify(sparsePngPairs) !== JSON.stringify(expected24Pairs)) {
+    throw new Error(`sparse PNG symbol bucket pairs mismatch:\nactual:   ${JSON.stringify(sparsePngPairs)}\nexpected: ${JSON.stringify(expected24Pairs)}`);
+  }
+
+  // Max-reserved-width SVG density boundary for 24 buckets: left=58, reserved=110 -> symbolPlotW = svgW - 168.
+  // 599 -> symbolPlotW=431 (17.958 -> 0), 600 -> 432 (18.0 -> 26), 601 -> 433 (18.042 -> 26).
+  for (const [svgW, expectedCircles] of [[599, 0], [600, 26], [601, 26]]) {
+    await page.evaluate((w) => { document.getElementById('analysisWrap').style.width = `${w}px`; }, svgW);
+    await page.waitForFunction(
+      ([w, n]) => {
+        const svg = document.getElementById('analysisChart');
+        return svg && svg.viewBox.baseVal.width === w && document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === n;
+      },
+      [svgW, expectedCircles],
+      { timeout: 5000 },
+    );
+  }
+  await page.evaluate(() => { document.getElementById('analysisWrap').style.width = ''; });
+  await page.waitForFunction(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 26, undefined, { timeout: 5000 });
+
+  // Narrow 390px viewport hides dense SVG symbols (0) while fixed 1600x1132 PNG export still renders all 26 symbols using Canvas's own slot (57.5px).
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForFunction(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 0, undefined, { timeout: 5000 });
+  const mobileExport = await capturePngExport();
+  const mobilePngPairs = await toPngPairs(mobileExport.ops.filter((op) => op.type === 'symbol'), 24);
+  if (JSON.stringify(mobilePngPairs) !== JSON.stringify(expected24Pairs)) {
+    throw new Error(`mobile 390px wide PNG export must render all 26 symbols independently of screen width: got ${mobilePngPairs.length}`);
+  }
+
+  // Hidden #displaySectionAnalysis panel must NOT suppress PNG export symbols; re-enabling restores SVG symbols.
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.waitForFunction(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 26, undefined, { timeout: 5000 });
+  await page.locator('#displaySettingsButton').click();
+  await page.locator('#displaySectionAnalysis').uncheck();
+  await page.locator('#displaySettingsButton').click();
+  await page.waitForFunction(() => document.querySelector('.analysis-panel').hidden === true, undefined, { timeout: 5000 });
+  await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+    page.locator('#refreshButton').click(),
+  ]);
+  const hiddenExport = await capturePngExport();
+  const hiddenPngPairs = await toPngPairs(hiddenExport.ops.filter((op) => op.type === 'symbol'), 24);
+  if (JSON.stringify(hiddenPngPairs) !== JSON.stringify(expected24Pairs)) {
+    throw new Error(`hidden analysis panel PNG export lost symbols: got ${hiddenPngPairs.length}`);
+  }
+  await page.locator('#displaySettingsButton').click();
+  await page.locator('#displaySectionAnalysis').check();
+  await page.locator('#displaySettingsButton').click();
+  await page.waitForFunction(() => !document.querySelector('.analysis-panel').hidden && document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 26, undefined, { timeout: 5000 });
+
+  // Null cacheRate (denominator === 0) omits cacheRate dot while keeping successRate dot.
+  currentPoints = [
+    makeHourly('2026-08-23T10:00:00Z', 10, 0, 800, 1000),
+    makeHourly('2026-08-23T11:00:00Z', 5, 5, 0, 0),
+  ];
+  await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+    page.locator('#refreshButton').click(),
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 3, undefined, { timeout: 5000 });
+
+  // >36 buckets (48h, 10 contiguous hours):
+  // (a) stable symbol count when toggling latency/ttft/percent at critical width (svgW=1032 -> symbolPlotW=864 -> 18.0/bucket),
+  // (b) 200px 6-bucket dual-right-axis guard never draws overlapping contiguous dots.
+  currentPoints = Array.from({ length: 10 }, (_, k) => makeHourly(`2026-08-23T${String(10 + k).padStart(2, '0')}:00:00Z`, 20, 0, 800, 1000));
+  await page.locator('#rangeButton').click();
+  await page.locator('[data-date="2026-08-22"]').click();
+  await page.locator('[data-date="2026-08-23"]').click();
+  await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+    page.locator('#confirmDateRange').click(),
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll('#analysisHitLayer .bar-hit').length === 48 && document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 20, undefined, { timeout: 5000 });
+
+  await page.evaluate(() => { document.getElementById('analysisWrap').style.width = '1032px'; });
+  await page.waitForFunction(() => document.getElementById('analysisChart').viewBox.baseVal.width === 1032 && document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 20, undefined, { timeout: 5000 });
+  const beforeAxisToggle = await page.evaluate(() => Array.from(document.querySelectorAll('#analysisPlot circle.analysis-symbol[stroke="var(--metric-success)"], #analysisPlot circle.analysis-symbol[stroke="var(--metric-cache-rate)"]')).length);
+  await page.locator('.series-key-button[data-series="latency"]').click();
+  await page.waitForFunction(() => Boolean(document.querySelector('#analysisPlot .analysis-latency-axis')) && document.querySelectorAll('#analysisPlot circle.analysis-symbol').length === 30, undefined, { timeout: 5000 });
+  const afterAxisToggle = await page.evaluate(() => Array.from(document.querySelectorAll('#analysisPlot circle.analysis-symbol[stroke="var(--metric-success)"], #analysisPlot circle.analysis-symbol[stroke="var(--metric-cache-rate)"]')).length);
+  if (beforeAxisToggle !== 20 || afterAxisToggle !== 20) {
+    throw new Error(`toggling latency axis altered existing percent symbols at svgW=1032: before=${beforeAxisToggle} after=${afterAxisToggle}`);
+  }
+  await page.evaluate(() => { document.getElementById('analysisWrap').style.width = ''; });
+  await page.locator('.series-key-button[data-series="latency"]').click();
+
+  // 200px 6-bucket dual-right-axis guard: keep latency + percent on, 6 contiguous minute buckets -> actual slot=40/6=6.67 -> 0 circles.
+  currentPoints = Array.from({ length: 6 }, (_, m) => ({ ...claudePointMinute601, hour: `2026-08-23T10:0${m}:00Z` }));
+  await page.locator('.series-key-button[data-series="latency"]').click();
+  await page.locator('#rangeButton').click();
+  await page.locator('[data-date="2026-08-23"]').click();
+  await page.locator('[data-date="2026-08-23"]').click();
+  await page.evaluate(() => {
+    const start = document.getElementById('startTime');
+    const end = document.getElementById('endTime');
+    start.value = '10:00:00'; start.dispatchEvent(new Event('input', { bubbles: true })); start.dispatchEvent(new Event('change', { bubbles: true }));
+    end.value = '10:06:00'; end.dispatchEvent(new Event('input', { bubbles: true })); end.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await Promise.all([
+    page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+    page.locator('#confirmDateRange').click(),
+  ]);
+  await page.evaluate(() => { document.getElementById('analysisWrap').style.width = '200px'; });
+  await page.waitForFunction(() => document.getElementById('analysisChart').viewBox.baseVal.width === 200 && document.querySelectorAll('#analysisHitLayer .bar-hit').length === 6, undefined, { timeout: 5000 });
+  const narrowDualCircles = await page.evaluate(() => document.querySelectorAll('#analysisPlot circle.analysis-symbol').length);
+  if (narrowDualCircles !== 0) {
+    throw new Error(`200px 6-bucket dual-right-axis chart must not draw overlapping circles, got ${narrowDualCircles}`);
+  }
+  await page.evaluate(() => { document.getElementById('analysisWrap').style.width = ''; });
+  await page.locator('.series-key-button[data-series="latency"]').click();
+
+  // Canvas 76 vs 77 bucket boundary (1380/76=18.16 >= 18 -> 6 symbols; 1380/77=17.92 < 18 -> 0 symbols for 3 contiguous points).
+  currentPoints = [
+    { ...claudePointMinute601, hour: '2026-08-23T10:10:00Z' },
+    { ...claudePointMinute601, hour: '2026-08-23T10:11:00Z' },
+    { ...claudePointMinute601, hour: '2026-08-23T10:12:00Z' },
+  ];
+  for (const [endTimeStr, expectedBuckets, expectedPngSyms] of [['11:16:00', 76, 6], ['11:17:00', 77, 0]]) {
+    await page.locator('#rangeButton').click();
+    await page.evaluate((et) => {
+      const end = document.getElementById('endTime');
+      end.value = et;
+      end.dispatchEvent(new Event('input', { bubbles: true }));
+      end.dispatchEvent(new Event('change', { bubbles: true }));
+    }, endTimeStr);
+    await Promise.all([
+      page.waitForResponse((res) => new URL(res.url()).pathname === `${host.managementBase}/stats/trends`),
+      page.locator('#confirmDateRange').click(),
+    ]);
+    await page.waitForFunction((n) => document.querySelectorAll('#analysisHitLayer .bar-hit').length === n, expectedBuckets, { timeout: 5000 });
+    const boundaryExport = await capturePngExport();
+    const symCount = boundaryExport.ops.filter((op) => op.type === 'symbol').length;
+    if (symCount !== expectedPngSyms) {
+      throw new Error(`Canvas PNG ${expectedBuckets}-bucket boundary mismatch: expected ${expectedPngSyms} symbols, got ${symCount}`);
+    }
   }
 
   // Empty analysis chart (no calls) must omit grid lines and bottom/right axes on both desktop and mobile even with latency + percent series enabled.

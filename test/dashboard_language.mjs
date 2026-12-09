@@ -183,7 +183,7 @@ try {
     await page.click('#priceEditCancel');
     await page.click('#cancelPricing');
 
-    // CSV exports must open with the exact localized 26-column header rows.
+    // CSV exports must open with the exact localized 28-column header rows.
     await page.click('#exportButton');
     await page.click('#exportCSV');
     await waitForExports(page, 2);

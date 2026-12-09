@@ -538,3 +538,93 @@ func TestEstimateRequestCostClaudeAccountingAndWriteOnlyCache(t *testing.T) {
 		t.Fatalf("openai-compatibility accounting = %+v", compat)
 	}
 }
+
+func TestEstimateRequestCostCompactionLegsTTLAndSpeedTier(t *testing.T) {
+	in1, out1, cr1, cw1 := uint64(150_000), uint64(3_500), uint64(0), uint64(0)
+	in2, out2, cw2, cw1h2 := uint64(50_000), uint64(1_000), uint64(3_000), uint64(3_000)
+	upCost := 9.99
+
+	prices := map[string]ModelPrice{
+		"claude-opus": {
+			Input:           5,
+			Output:          25,
+			CacheRead:       0.5,
+			CacheCreation:   6.25,
+			CacheCreation1h: 10.0,
+			ContextTiers: []ContextPriceTier{
+				{Threshold: 120_000, Input: 10, Output: 50, CacheRead: 1.0, CacheCreation: 12.5, CacheCreation1h: 20.0},
+			},
+			SpeedTiers: map[string]ServiceTierPrice{
+				"fast": {Input: 30, Output: 150, CacheRead: 3.0, CacheCreation: 37.5, CacheCreation1h: 60.0},
+			},
+		},
+	}
+
+	req := RequestDetail{
+		Dimensions: Dimensions{Provider: "anthropic", ExecutorType: "claude", Model: "claude-opus"},
+		Counters:   Counters{InputTokens: 1_000, OutputTokens: 100},
+		Extended: &UsageExtended{
+			Iterations: []UsageIterationRecord{
+				{Type: "compaction", InputTokens: &in1, OutputTokens: &out1, CacheReadInputTokens: &cr1, CacheCreationInputTokens: &cw1},
+				{Type: "message", InputTokens: &in2, OutputTokens: &out2, CacheCreationInputTokens: &cw2, CacheCreation1hTokens: &cw1h2},
+			},
+			CostDetails: &UsageCostDetailsRecord{UpstreamInferenceCost: &upCost},
+		},
+	}
+	cost := estimateRequestCost(req, prices)
+	// Leg 1 (150k > 120k context tier): 150k*10/1M + 3.5k*50/1M = 1.5 + 0.175 = 1.675
+	// Leg 2 (53k <= 120k base): 50k*5/1M + 1k*25/1M + 3k*10.0/1M = 0.25 + 0.025 + 0.03 = 0.305
+	// Total = 1.98 (ReportedCostUSD=9.99 must NOT be added to TotalUSD; CacheCreation1hUSD=0.03 must NOT be added twice).
+	if !cost.Priced || cost.Coverage != "complete" {
+		t.Fatalf("compaction cost coverage = %+v", cost)
+	}
+	if math.Abs(cost.TotalUSD-1.98) > 1e-12 || math.Abs(cost.CacheCreation1hUSD-0.03) > 1e-12 {
+		t.Fatalf("compaction TotalUSD=%.6f Cache1hUSD=%.6f, want 1.98 / 0.03", cost.TotalUSD, cost.CacheCreation1hUSD)
+	}
+	if cost.ReportedCostUSD == nil || *cost.ReportedCostUSD != 9.99 {
+		t.Fatalf("ReportedCostUSD = %v, want 9.99", cost.ReportedCostUSD)
+	}
+
+	// Speed "fast" uses SpeedTiers["fast"] without colliding with ServiceTiers["priority"].
+	fastReq := RequestDetail{
+		Dimensions: Dimensions{Provider: "anthropic", ExecutorType: "claude", Model: "claude-opus", ServiceTier: "standard"},
+		Speed:      "fast",
+		Counters:   Counters{InputTokens: 1_000, OutputTokens: 100},
+	}
+	fastCost := estimateRequestCost(fastReq, prices)
+	wantFast := 1_000.0*30/1_000_000 + 100.0*150/1_000_000
+	if fastCost.PriceSpeedTier != "fast" || fastCost.PriceServiceTier != "" || math.Abs(fastCost.TotalUSD-wantFast) > 1e-12 {
+		t.Fatalf("fast speed tier cost = %+v, want %v", fastCost, wantFast)
+	}
+
+	// Unconfigured SpeedTiers["turbo"] and missing 1h TTL fall back cleanly with coverage="partial".
+	partialPrices := map[string]ModelPrice{"claude-opus": {Input: 5, Output: 25, CacheCreation: 6.25}}
+	partialReq := RequestDetail{
+		Dimensions:            Dimensions{Provider: "anthropic", ExecutorType: "claude", Model: "claude-opus"},
+		Speed:                 "turbo",
+		CacheCreation1hTokens: 1_000,
+		Counters:              Counters{InputTokens: 1_000, OutputTokens: 100, CacheCreationTokens: 1_000},
+	}
+	partialCost := estimateRequestCost(partialReq, partialPrices)
+	if !partialCost.Priced || partialCost.Coverage != "partial" || len(partialCost.MissingReasons) != 2 {
+		t.Fatalf("expected partial coverage with missing speed+1h reasons, got %+v", partialCost)
+	}
+}
+
+func TestEstimateRequestCostSeparateReasoningAndAudioModality(t *testing.T) {
+	audioIn := uint64(400)
+	prices := map[string]ModelPrice{
+		"gemini-audio": {Input: 2, Output: 10, Reasoning: 12, InputAudio: 6},
+	}
+	req := RequestDetail{
+		Dimensions: Dimensions{Provider: "gemini", Model: "gemini-audio"},
+		Counters:   Counters{InputTokens: 1_000, OutputTokens: 100, ReasoningTokens: 200},
+		Extended:   &UsageExtended{Modalities: &UsageModalityCounters{AudioInputTokens: &audioIn}},
+	}
+	cost := estimateRequestCost(req, prices)
+	// Input: 400*6/1M + 600*2/1M = 0.0024 + 0.0012 = 0.0036
+	// Output: 100*10/1M + 200*12/1M = 0.001 + 0.0024 = 0.0034 (ReasoningUSD=0.0024 inside OutputUSD)
+	if math.Abs(cost.InputUSD-0.0036) > 1e-12 || math.Abs(cost.OutputUSD-0.0034) > 1e-12 || math.Abs(cost.ReasoningUSD-0.0024) > 1e-12 || math.Abs(cost.TotalUSD-0.0070) > 1e-12 {
+		t.Fatalf("audio + separate reasoning cost = %+v", cost)
+	}
+}

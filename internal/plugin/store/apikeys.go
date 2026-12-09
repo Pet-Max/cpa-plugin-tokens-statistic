@@ -19,28 +19,32 @@ const (
 )
 
 func (s *Store) APIKeyLabels() (map[string]string, error) {
-	resp := make(chan labelQueryResult, 1)
-	if err := s.send(labelQueryCommand{resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan labelQueryResult) any {
+		return labelQueryCommand{resp: resp}
+	})
+	if err != nil {
 		return nil, err
 	}
-	result := <-resp
 	return result.labels, result.err
 }
 
 func (s *Store) SetAPIKeyLabel(hash, label string) error {
-	resp := make(chan error, 1)
-	if err := s.send(labelSetCommand{hash: hash, label: label, resp: resp}); err != nil {
-		return err
+	err, sendErr := requestStore(s, func(resp chan error) any {
+		return labelSetCommand{hash: hash, label: label, resp: resp}
+	})
+	if sendErr != nil {
+		return sendErr
 	}
-	return <-resp
+	return err
 }
 
 func (s *Store) ResolveAPIKeyHash(hash string) (string, error) {
-	resp := make(chan apiKeyResolveResult, 1)
-	if err := s.send(apiKeyResolveCommand{hash: hash, resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan apiKeyResolveResult) any {
+		return apiKeyResolveCommand{hash: hash, resp: resp}
+	})
+	if err != nil {
 		return "", err
 	}
-	result := <-resp
 	return result.ref, result.err
 }
 

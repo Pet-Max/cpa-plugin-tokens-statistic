@@ -16,21 +16,52 @@ import (
 )
 
 func (s *Store) Record(usage Usage) error {
-	resp := make(chan error, 1)
-	if err := s.send(recordCommand{usage: usage, resp: resp}); err != nil {
-		return err
+	err, sendErr := requestStore(s, func(resp chan error) any {
+		return recordCommand{usage: usage, resp: resp}
+	})
+	if sendErr != nil {
+		return sendErr
 	}
-	return <-resp
+	return err
 }
 
 func (s *Store) send(command any) error {
 	s.stateMu.RLock()
-	defer s.stateMu.RUnlock()
-	if s.closed {
-		return errors.New("store is closed")
+	closed := s.closed
+	s.stateMu.RUnlock()
+	if closed {
+		return ErrStoreClosed
 	}
-	s.commands <- command
-	return nil
+	select {
+	case <-s.done:
+		return s.terminalFailure()
+	case s.commands <- command:
+		return nil
+	}
+}
+
+func waitResponse[T any](s *Store, resp <-chan T) (T, error) {
+	var zero T
+	select {
+	case value := <-resp:
+		return value, nil
+	case <-s.done:
+		select {
+		case value := <-resp:
+			return value, nil
+		default:
+		}
+		return zero, s.terminalFailure()
+	}
+}
+
+func requestStore[T any](s *Store, makeCmd func(chan T) any) (T, error) {
+	var zero T
+	resp := make(chan T, 1)
+	if err := s.send(makeCmd(resp)); err != nil {
+		return zero, err
+	}
+	return waitResponse(s, resp)
 }
 
 func (s *Store) run(actor *storeActor) {
@@ -41,13 +72,26 @@ func (s *Store) run(actor *storeActor) {
 		var pending any
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				fmt.Fprintf(os.Stderr, "tokens-statistic: store actor panic: %v\n%s", recovered, debug.Stack())
+				panicErr := fmt.Errorf("store actor panic: %v", recovered)
+				fmt.Fprintf(os.Stderr, "tokens-statistic: %v\n%s", panicErr, debug.Stack())
+				s.setTerminalFailure(panicErr)
 				if pending != nil {
 					// The interrupted command's work may have partially run; answer
 					// it so the caller does not block forever. Non-blocking: when the
 					// command already produced its own answer, drop this one.
-					actor.respondWith(pending, fmt.Errorf("store actor panic: %v", recovered))
+					actor.respondWith(pending, panicErr)
 				}
+				// Drain buffered commands so queued callers fail fast instead of
+				// hanging until they notice s.done closed.
+				for {
+					select {
+					case queued := <-s.commands:
+						actor.respondWith(queued, panicErr)
+					default:
+						goto drained
+					}
+				}
+			drained:
 				// The loop is about to exit with no one left to run the close
 				// command's flush+db.Close. Best-effort release of the bbolt file
 				// lock so a same-process handover can still reopen the database.
@@ -91,6 +135,23 @@ func (s *Store) run(actor *storeActor) {
 				item.resp <- actor.record(item.usage)
 			case queryCommand:
 				now := time.Now().UTC()
+				opts := QueryOptions{
+					Scope:     item.scope,
+					TZName:    item.tzName,
+					TZMinutes: item.tzMinutes,
+					Location:  item.location,
+				}
+				opts.Scope = opts.normalizedScope()
+				if opts.Location == nil {
+					opts.Location = opts.resolvedLocation()
+				}
+				if item.includeCosts {
+					if err := actor.flush(now); err != nil {
+						actor.lastFlushErr = err
+						item.resp <- queryResult{err: err}
+						return false
+					}
+				}
 				if requiresExactStats(item.queryRange) {
 					if err := actor.flush(now); err != nil {
 						actor.lastFlushErr = err
@@ -106,18 +167,40 @@ func (s *Store) run(actor *storeActor) {
 						// rows back per model. A zero spec would blank them.
 						spec = allGroupFields()
 					}
-					stats, err := actor.queryExactStats(item.queryRange, item.filter, spec, now)
+					stats, err := actor.queryExactStatsWithOptions(item.queryRange, item.filter, spec, now, opts)
 					if err != nil {
 						item.resp <- queryResult{err: err}
 						return false
 					}
+					stats.PriceBookRevision = actor.priceRevision
+					stats.HighWater = actor.nextRequestSeq
+					stats.DataGeneration = actor.costGeneration
+					stats.Scope = opts.Scope
 					switch item.mode {
 					case statsQueryInitial:
-						item.resp <- queryResult{initial: initialStatsFromFullWithGranularity(stats, item.queryRange, item.granularity)}
+						initResp := initialStatsFromFullWithGranularityAndLocation(stats, item.queryRange, item.granularity, opts.Location)
+						initResp.PriceBookRevision = actor.priceRevision
+						initResp.HighWater = actor.nextRequestSeq
+						initResp.DataGeneration = actor.costGeneration
+						initResp.Scope = opts.Scope
+						item.resp <- queryResult{initial: initResp}
 					case statsQueryTrend:
-						item.resp <- queryResult{trend: trendStatsFromFullWithGranularity(stats, item.queryRange, item.granularity)}
+						trendResp := trendStatsFromFullWithGranularityAndLocation(stats, item.queryRange, item.granularity, opts.Location)
+						trendResp.Scope = opts.Scope
+						trendResp.HighWater = actor.nextRequestSeq
+						item.resp <- queryResult{trend: trendResp}
 					case statsQueryGroups:
-						item.resp <- queryResult{groups: GroupStatsPage{SchemaVersion: 2, GeneratedAt: stats.GeneratedAt, Range: stats.Range, Items: stats.Groups, Total: len(stats.Groups)}}
+						item.resp <- actor.groupQueryResult(GroupStatsPage{
+							SchemaVersion:     2,
+							GeneratedAt:       stats.GeneratedAt,
+							Range:             stats.Range,
+							Scope:             opts.Scope,
+							PriceBookRevision: actor.priceRevision,
+							HighWater:         actor.nextRequestSeq,
+							DataGeneration:    actor.costGeneration,
+							Items:             stats.Groups,
+							Total:             len(stats.Groups),
+						}, item, now)
 					default:
 						item.resp <- queryResult{stats: stats}
 					}
@@ -136,11 +219,12 @@ func (s *Store) run(actor *storeActor) {
 						item.resp <- queryResult{err: err}
 						return false
 					}
-					health, err := actor.queryHealth(item.filter, now, int64(item.tzMinutes)*60)
+					health, err := actor.queryHealthWithOptions(item.filter, now, opts)
 					if err != nil {
 						item.resp <- queryResult{err: err}
 						return false
 					}
+					health.Scope = opts.Scope
 					item.resp <- queryResult{health: health}
 					return false
 				}
@@ -150,13 +234,26 @@ func (s *Store) run(actor *storeActor) {
 				}
 				switch item.mode {
 				case statsQueryInitial:
-					item.resp <- queryResult{initial: buildInitialStatsForRangeWithGranularity(actor.data, actor.since, actor.lastUsed, item.queryRange, item.filter, now, actor.apiKeyCiphertexts, item.granularity)}
+					initResp := buildInitialStatsWithOptions(actor.data, actor.since, actor.lastUsed, item.queryRange, item.filter, now, actor.apiKeyCiphertexts, item.granularity, opts)
+					initResp.PriceBookRevision = actor.priceRevision
+					initResp.HighWater = actor.nextRequestSeq
+					initResp.DataGeneration = actor.costGeneration
+					item.resp <- queryResult{initial: initResp}
 				case statsQueryTrend:
-					item.resp <- queryResult{trend: buildStatsTrendForRangeWithGranularity(actor.data, actor.since, item.queryRange, item.filter, now, item.granularity)}
+					trendResp := buildStatsTrendWithOptions(actor.data, actor.since, item.queryRange, item.filter, now, item.granularity, opts)
+					trendResp.HighWater = actor.nextRequestSeq
+					item.resp <- queryResult{trend: trendResp}
 				case statsQueryGroups:
-					item.resp <- queryResult{groups: buildGroupsForRange(actor.data, item.queryRange, item.filter, now, actor.apiKeyCiphertexts, item.spec)}
+					groupsResp := buildGroupsWithOptions(actor.data, item.queryRange, item.filter, now, actor.apiKeyCiphertexts, item.spec, opts)
+					groupsResp.PriceBookRevision = actor.priceRevision
+					groupsResp.HighWater = actor.nextRequestSeq
+					groupsResp.DataGeneration = actor.costGeneration
+					item.resp <- actor.groupQueryResult(groupsResp, item, now)
 				default:
-					stats := buildStatsForRangeWithFilter(actor.data, actor.since, actor.lastUsed, item.queryRange, item.filter, now, actor.apiKeyCiphertexts, allGroupFields())
+					stats := buildStatsWithOptions(actor.data, actor.since, actor.lastUsed, item.queryRange, item.filter, now, actor.apiKeyCiphertexts, allGroupFields(), opts)
+					stats.PriceBookRevision = actor.priceRevision
+					stats.HighWater = actor.nextRequestSeq
+					stats.DataGeneration = actor.costGeneration
 					item.resp <- queryResult{stats: stats}
 				}
 			case requestQueryCommand:
@@ -166,7 +263,7 @@ func (s *Store) run(actor *storeActor) {
 					item.resp <- requestQueryResult{err: err}
 					return false
 				}
-				page, err := actor.queryRequests(item.queryRange, item.offset, item.limit, item.model, item.filter, item.result, now)
+				page, err := actor.queryRequestsWithScope(item.queryRange, item.offset, item.limit, item.model, item.filter, item.result, item.scope, now)
 				item.resp <- requestQueryResult{page: page, err: err}
 			case preferencesQueryCommand:
 				item.resp <- preferencesResult{preferences: cloneDashboardPreferences(actor.dashboardPreferences)}
@@ -183,7 +280,7 @@ func (s *Store) run(actor *storeActor) {
 			case priceQueryCommand:
 				item.resp <- priceQueryResult{response: actor.priceBookResponse()}
 			case savePricesCommand:
-				response, err := actor.saveModelPrices(item.prices, item.settings)
+				response, err := actor.saveModelPrices(item.prices, item.settings, item.expectedRevision)
 				item.resp <- priceQueryResult{response: response, err: err}
 			case syncPricesCommand:
 				response, err := actor.applyModelPriceSync(item.prices, item.settings, item.metadata, item.expectedRevision)
@@ -206,7 +303,13 @@ func (s *Store) run(actor *storeActor) {
 					item.resp <- costSnapshotResult{err: errs.WithStatus(400, "%v", err)}
 					return false
 				}
+				tx, err := actor.db.Begin(false)
+				if err != nil {
+					item.resp <- costSnapshotResult{err: err}
+					return false
+				}
 				item.resp <- costSnapshotResult{snapshot: costQuerySnapshot{
+					readTx:        tx,
 					Range:         item.queryRange.Name,
 					Start:         item.queryRange.Start,
 					End:           item.queryRange.End,
@@ -217,6 +320,7 @@ func (s *Store) run(actor *storeActor) {
 					HighWater:     actor.nextRequestSeq,
 					Generation:    actor.costGeneration,
 					Filter:        item.filter,
+					Scope:         item.scope,
 				}}
 			case resetCommand:
 				if err := actor.retryFailedFlush(time.Now().UTC()); err != nil {

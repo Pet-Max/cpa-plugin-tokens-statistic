@@ -2,7 +2,6 @@ package store
 
 import (
 	"encoding/json"
-	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -23,58 +22,24 @@ type HealthPoint struct {
 	Counters
 }
 
-type cacheAccounting uint8
-
-const (
-	cacheAccountingSubset cacheAccounting = iota
-	cacheAccountingIndependent
-)
-
-// cacheAccountingForDimensions mirrors the dashboard's cacheAccountingKind so
-// bucket cache rates follow the same provider semantics as the request table.
+// cacheAccountingForDimensions delegates protocol cache-accounting semantics
+// to ClassifyProtocol so bucket cache rates follow the single source of truth.
 func cacheAccountingForDimensions(d Dimensions) (cacheAccounting, bool) {
-	provider := strings.ToLower(strings.TrimSpace(d.Provider))
-	executor := strings.ToLower(strings.TrimSpace(d.ExecutorType))
-	value := provider + " " + executor
-	if provider == "openai-compatibility" || strings.HasPrefix(provider, "openai-compatible-") || executor == "openaicompatexecutor" {
-		return cacheAccountingSubset, true
-	}
-	if provider == "claude" || provider == "anthropic" || strings.Contains(value, "claude") || strings.Contains(value, "anthropic") {
-		return cacheAccountingIndependent, true
-	}
-	if provider == "openai" || provider == "codex" || provider == "gemini" || provider == "gemini-interactions" {
-		return cacheAccountingSubset, true
-	}
-	for _, marker := range []string{"openai", "codex", "xai", "grok", "kimi", "qwen", "deepseek", "openrouter", "gemini", "aistudio", "antigravity", "vertex", "interaction"} {
-		if strings.Contains(value, marker) {
-			return cacheAccountingSubset, true
-		}
-	}
-	return cacheAccountingSubset, false
+	cacheKind, _, known := ClassifyProtocol(d)
+	return cacheKind, known
 }
 
 // cacheRateParts reduces one aggregate row to the numerator/denominator pair
-// of its accounting-aware cache rate. CLIProxyAPI reports CachedTokens and
-// CacheReadTokens with the same value, so the numerator must count cache
-// tokens once. ok is false for rows whose cache fields are inconsistent with
-// the row's accounting flavour or that carry no input total, matching the
-// dashboard's request-table logic of skipping what it cannot classify.
+// of its accounting-aware cache rate using ResolveCacheRead so write-only
+// cache echoes and inconsistent alias buckets are never double-counted.
 func cacheRateParts(kind cacheAccounting, c Counters) (numerator, denominator uint64, ok bool) {
-	if c.CacheReadTokens > 0 {
-		numerator = c.CacheReadTokens
-	} else if c.CacheCreationTokens > 0 && c.CachedTokens == c.CacheCreationTokens {
-		numerator = 0
-	} else if kind == cacheAccountingIndependent {
-		if c.CacheCreationTokens == 0 && c.CachedTokens > 0 {
-			numerator = c.CachedTokens
-		} else if c.CachedTokens != 0 {
-			return 0, 0, false
-		}
-	} else if c.CachedTokens > 0 {
-		numerator = c.CachedTokens
+	var okCache bool
+	numerator, okCache = ResolveCacheRead(kind, true, c)
+	if !okCache {
+		return 0, 0, false
 	}
 	if kind == cacheAccountingIndependent {
-		denominator = c.InputTokens + c.CacheCreationTokens + numerator
+		denominator = saturatingAdd(c.InputTokens, saturatingAdd(c.CacheCreationTokens, numerator))
 	} else {
 		denominator = c.InputTokens
 	}
@@ -85,23 +50,26 @@ func cacheRateParts(kind cacheAccounting, c Counters) (numerator, denominator ui
 }
 
 // HealthCall is one individual request shown in the live tail of the health
-// panel. Only non-sensitive fields are exposed — API key identities never
-// leave the store. Provider/ExecutorType carry no identity either (the
-// request log already serves them) and let the dashboard classify cache
-// accounting exactly like the request table does.
+// panel. API-key identities are omitted. Accounting-aware cache sums are
+// computed in the store so the panel does not need to infer token semantics.
 type HealthCall struct {
-	Time                string `json:"time"`
-	Failed              bool   `json:"failed"`
-	LatencyNS           uint64 `json:"latency_ns"`
-	TTFTNS              uint64 `json:"ttft_ns"`
-	TotalTokens         uint64 `json:"total_tokens"`
-	InputTokens         uint64 `json:"input_tokens"`
-	CacheReadTokens     uint64 `json:"cache_read_tokens"`
-	CachedTokens        uint64 `json:"cached_tokens"`
-	CacheCreationTokens uint64 `json:"cache_creation_tokens"`
-	Model               string `json:"model"`
-	Provider            string `json:"provider"`
-	ExecutorType        string `json:"executor_type"`
+	Time                 string          `json:"time"`
+	Failed               bool            `json:"failed"`
+	LatencyNS            uint64          `json:"latency_ns"`
+	TTFTNS               uint64          `json:"ttft_ns"`
+	TotalTokens          uint64          `json:"total_tokens"`
+	InputTokens          uint64          `json:"input_tokens"`
+	CacheReadTokens      uint64          `json:"cache_read_tokens"`
+	CachedTokens         uint64          `json:"cached_tokens"`
+	CacheCreationTokens  uint64          `json:"cache_creation_tokens"`
+	Model                string          `json:"model"`
+	Provider             string          `json:"provider"`
+	ExecutorType         string          `json:"executor_type"`
+	NonGenerate          bool            `json:"non_generate,omitempty"`
+	Operation            string          `json:"operation,omitempty"`
+	CacheRateNumerator   uint64          `json:"cache_rate_numerator,omitempty"`
+	CacheRateDenominator uint64          `json:"cache_rate_denominator,omitempty"`
+	Accounting           *CanonicalUsage `json:"accounting,omitempty"`
 }
 
 // HealthResponse carries the rolling windows of the health panel: Day
@@ -111,6 +79,8 @@ type HealthCall struct {
 type HealthResponse struct {
 	SchemaVersion uint32        `json:"schema_version"`
 	GeneratedAt   string        `json:"generated_at"`
+	Scope         string        `json:"scope,omitempty"`
+	TZName        string        `json:"tz_name,omitempty"`
 	WarnPercent   int           `json:"warn_percent"`
 	CritPercent   int           `json:"crit_percent"`
 	Day           []HealthPoint `json:"day"`
@@ -118,25 +88,18 @@ type HealthResponse struct {
 	Calls         []HealthCall  `json:"calls"`
 }
 
-// healthCallWindow bounds how far back the live tail reaches: the live-tail ("recent") row
-// shows individual calls from the last hour only, so stale traffic never
-// masquerades as current health.
 const healthCallWindow = time.Hour
 
-// queryHealth builds the fixed windows plus the live tail of individual
-// calls backing the live-tail ("recent") row. tzSeconds is the viewer's offset east of UTC;
-// window buckets align to the viewer's local clock (local midnight for the
-// day window, local hour boundaries for the hour window).
-func (a *storeActor) queryHealth(filter Filter, now time.Time, tzSeconds int64) (HealthResponse, error) {
-	resp := buildHealthWindows(a.data, filter, now, tzSeconds)
-	resp.Calls = a.lastCalls(filter, 24, now)
+func (a *storeActor) queryHealthWithOptions(filter Filter, now time.Time, opts QueryOptions) (HealthResponse, error) {
+	scope := opts.normalizedScope()
+	resp := buildHealthWindowsWithOptions(a.data, filter, now, opts)
+	resp.Calls = a.lastCallsWithScope(filter, 24, now, scope)
 	return resp, nil
 }
 
-// lastCalls returns up to limit individual requests from the last hour,
-// oldest → newest, filtered by object dimensions, scanning the request log
-// backwards from the newest entry.
-func (a *storeActor) lastCalls(filter Filter, limit int, now time.Time) []HealthCall {
+// lastCallsWithScope returns up to limit individual requests from the last hour,
+// oldest → newest, filtered by object dimensions and scope.
+func (a *storeActor) lastCallsWithScope(filter Filter, limit int, now time.Time, scope string) []HealthCall {
 	cutoff := now.Add(-healthCallWindow)
 	collected := make([]HealthCall, 0, limit)
 	_ = a.db.View(func(tx *bolt.Tx) error {
@@ -157,113 +120,180 @@ func (a *storeActor) lastCalls(filter Filter, limit int, now time.Time) []Health
 			if err := json.Unmarshal(value, &item); err != nil {
 				continue
 			}
+			if !matchesScope(scope, item.NonGenerate) {
+				continue
+			}
 			dimensions := SanitizeDimensionsSource(item.Dimensions)
 			if !filter.matches(dimensions) {
 				continue
 			}
+			var rateNum, rateDen uint64
+			usage := usageForDetail(item)
+			accounting := resolveUsageAccounting(usage)
+			item.Accounting = &accounting
+			item.Counters = usage.Counters.withTokenTotals(tokensForAccounting(usage.Counters, accounting))
+			if num, den, ok := canonicalCacheRateParts(item.Accounting); ok {
+				rateNum, rateDen = num, den
+			}
 			collected = append(collected, HealthCall{
-				Time:                requestedAt.Format(time.RFC3339),
-				Failed:              dimensions.Failed,
-				LatencyNS:           item.LatencyNS,
-				TTFTNS:              item.TTFTNS,
-				TotalTokens:         item.Counters.TotalTokens,
-				InputTokens:         item.Counters.InputTokens,
-				CacheReadTokens:     item.Counters.CacheReadTokens,
-				CachedTokens:        item.Counters.CachedTokens,
-				CacheCreationTokens: item.Counters.CacheCreationTokens,
-				Model:               CompactModelName(dimensions.Model),
-				Provider:            dimensions.Provider,
-				ExecutorType:        dimensions.ExecutorType,
+				Time:                 requestedAt.Format(time.RFC3339),
+				Failed:               dimensions.Failed,
+				LatencyNS:            item.LatencyNS,
+				TTFTNS:               item.TTFTNS,
+				TotalTokens:          item.Counters.TotalTokens,
+				InputTokens:          item.Counters.InputTokens,
+				CacheReadTokens:      item.Counters.CacheReadTokens,
+				CachedTokens:         item.Counters.CachedTokens,
+				CacheCreationTokens:  item.Counters.CacheCreationTokens,
+				Model:                CompactModelName(dimensions.Model),
+				Provider:             dimensions.Provider,
+				ExecutorType:         dimensions.ExecutorType,
+				NonGenerate:          item.NonGenerate,
+				Operation:            item.Operation,
+				CacheRateNumerator:   rateNum,
+				CacheRateDenominator: rateDen,
+				Accounting:           item.Accounting,
 			})
 		}
 		return nil
 	})
-	// The scan yields newest-first; the panel expects oldest → newest.
 	for left, right := 0, len(collected)-1; left < right; left, right = left+1, right-1 {
 		collected[left], collected[right] = collected[right], collected[left]
 	}
 	return collected
 }
 
-// buildHealthWindows reduces minute aggregates into the fixed rolling
-// windows. Unlike the range-based stats builders the windows are anchored at
-// the current bucket of `now` and never read time-range parameters: the health
-// panel is a "state of the service right now" surface. tzSeconds shifts the
-// bucket grid to the viewer's local clock (0 keeps UTC alignment) so a "day"
-// bucket is a local calendar day, matching the dashboard's frontend-side
-// chart bucketing.
 func buildHealthWindows(data map[aggregateKey]Counters, filter Filter, now time.Time, tzSeconds int64) HealthResponse {
-	nowUnix := now.Unix()
+	return buildHealthWindowsWithOptions(data, filter, now, QueryOptions{Scope: ScopeGenerate, TZMinutes: int(tzSeconds / 60)})
+}
+
+func buildHealthWindowsWithOptions(data map[aggregateKey]Counters, filter Filter, now time.Time, opts QueryOptions) HealthResponse {
+	scope := opts.normalizedScope()
+	loc := opts.resolvedLocation()
+	localNow := now.In(loc)
+
 	type healthWindow struct {
-		width  int64
-		count  int
-		start  int64
+		starts []int64
+		ends   []int64
 		points []HealthPoint
 	}
-	windows := []healthWindow{
-		{width: 3600, count: 24},
-		{width: 86400, count: 24},
-	}
-	for i := range windows {
-		w := &windows[i]
-		// Bucket boundaries satisfy (unix + tzSeconds) ≡ 0 (mod width), i.e.
-		// local midnight / local hour for the day / hour windows.
-		aligned := ((nowUnix+tzSeconds)/w.width)*w.width - tzSeconds
-		w.start = aligned - int64(w.count-1)*w.width
-		w.points = make([]HealthPoint, w.count)
-		for bucket := 0; bucket < w.count; bucket++ {
-			bucketStart := w.start + int64(bucket)*w.width
-			w.points[bucket] = HealthPoint{
-				BucketStart: time.Unix(bucketStart, 0).UTC().Format(time.RFC3339),
-				BucketEnd:   time.Unix(bucketStart+w.width, 0).UTC().Format(time.RFC3339),
-				Partial:     bucket == w.count-1,
+	makeHourWindow := func() healthWindow {
+		const count = 24
+		w := healthWindow{
+			starts: make([]int64, count),
+			ends:   make([]int64, count),
+			points: make([]HealthPoint, count),
+		}
+		base := localHourStart(now, loc)
+		for i := 0; i < count; i++ {
+			s := base.Add(time.Duration(i-(count-1)) * time.Hour)
+			e := s.Add(time.Hour)
+			w.starts[i] = s.UTC().Unix()
+			w.ends[i] = e.UTC().Unix()
+			w.points[i] = HealthPoint{
+				BucketStart: s.UTC().Format(time.RFC3339),
+				BucketEnd:   e.UTC().Format(time.RFC3339),
+				Partial:     i == count-1,
 			}
 		}
+		return w
 	}
-	for key, counters := range data {
+	makeDayWindow := func() healthWindow {
+		const count = 24
+		w := healthWindow{
+			starts: make([]int64, count),
+			ends:   make([]int64, count),
+			points: make([]HealthPoint, count),
+		}
+		base := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+		for i := 0; i < count; i++ {
+			s := base.AddDate(0, 0, i-(count-1))
+			e := s.AddDate(0, 0, 1)
+			w.starts[i] = s.UTC().Unix()
+			w.ends[i] = e.UTC().Unix()
+			w.points[i] = HealthPoint{
+				BucketStart: s.UTC().Format(time.RFC3339),
+				BucketEnd:   e.UTC().Format(time.RFC3339),
+				Partial:     i == count-1,
+			}
+		}
+		return w
+	}
+
+	windows := []healthWindow{makeHourWindow(), makeDayWindow()}
+	findBucket := func(w healthWindow, minute int64) int {
+		if len(w.starts) == 0 || minute < w.starts[0] || minute >= w.ends[len(w.ends)-1] {
+			return -1
+		}
+		lo, hi := 0, len(w.starts)-1
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			if minute < w.starts[mid] {
+				hi = mid - 1
+			} else if minute >= w.ends[mid] {
+				lo = mid + 1
+			} else {
+				return mid
+			}
+		}
+		return -1
+	}
+
+	for key, rawCounters := range data {
 		dimensions := SanitizeDimensionsSource(key.Dimensions)
 		if !filter.matches(dimensions) {
 			continue
 		}
+		counters := rawCounters.ForScope(scope).ForDisplay()
+		if counters.Requests == 0 {
+			continue
+		}
 		minute := key.Hour
-		numerator, denominator, hasRate := uint64(0), uint64(0), false
-		if kind, known := cacheAccountingForDimensions(dimensions); known {
-			numerator, denominator, hasRate = cacheRateParts(kind, counters)
-		}
+		numerator, denominator, hasRate := aggregateCacheRateParts(dimensions, counters)
 		for wi := range windows {
-			w := &windows[wi]
-			if minute < w.start {
+			index := findBucket(windows[wi], minute)
+			if index < 0 {
 				continue
 			}
-			index := int((minute - w.start) / w.width)
-			if index >= w.count {
-				continue
-			}
-			w.points[index].Counters.add(counters)
+			windows[wi].points[index].Counters.add(counters)
 			if hasRate {
-				w.points[index].CacheRateNumerator += numerator
-				w.points[index].CacheRateDenominator += denominator
+				windows[wi].points[index].CacheRateNumerator = saturatingAdd(windows[wi].points[index].CacheRateNumerator, numerator)
+				windows[wi].points[index].CacheRateDenominator = saturatingAdd(windows[wi].points[index].CacheRateDenominator, denominator)
 			}
 		}
+	}
+	tzLabel := opts.TZName
+	if tzLabel == "" && loc != nil {
+		tzLabel = loc.String()
 	}
 	return HealthResponse{
 		SchemaVersion: 1,
 		GeneratedAt:   now.UTC().Format(time.RFC3339),
+		Scope:         scope,
+		TZName:        tzLabel,
 		Day:           windows[0].points,
 		Days:          windows[1].points,
 	}
 }
 
-// QueryHealthByFilter returns the fixed rolling health windows filtered by
-// object dimensions (source, model, API key identities) aligned to the
-// viewer's timezone. tzMinutes is the offset east of UTC in minutes (the
-// inverse of JavaScript's getTimezoneOffset). It deliberately takes no time
-// range: the health panel ignores the dashboard's time-range filter.
 func (s *Store) QueryHealthByFilter(filter Filter, tzMinutes int) (HealthResponse, error) {
-	resp := make(chan queryResult, 1)
-	if err := s.send(queryCommand{filter: filter, tzMinutes: tzMinutes, mode: statsQueryHealth, resp: resp}); err != nil {
+	return s.QueryHealthWithOptions(filter, QueryOptions{Scope: ScopeGenerate, TZMinutes: tzMinutes})
+}
+
+func (s *Store) QueryHealthWithOptions(filter Filter, opts QueryOptions) (HealthResponse, error) {
+	result, err := requestStore(s, func(resp chan queryResult) any {
+		return queryCommand{
+			filter:    filter,
+			tzMinutes: opts.TZMinutes,
+			tzName:    opts.TZName,
+			location:  opts.Location,
+			scope:     opts.normalizedScope(),
+			mode:      statsQueryHealth,
+			resp:      resp,
+		}
+	})
+	if err != nil {
 		return HealthResponse{}, err
 	}
-	result := <-resp
 	return result.health, result.err
 }

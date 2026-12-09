@@ -18,11 +18,12 @@ func (s *Store) QueryModelPrices() (map[string]ModelPrice, error) {
 }
 
 func (s *Store) QueryPriceBook() (ModelPricesResponse, error) {
-	resp := make(chan priceQueryResult, 1)
-	if err := s.send(priceQueryCommand{resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan priceQueryResult) any {
+		return priceQueryCommand{resp: resp}
+	})
+	if err != nil {
 		return ModelPricesResponse{}, err
 	}
-	result := <-resp
 	return result.response, result.err
 }
 
@@ -32,6 +33,10 @@ func (s *Store) SaveModelPrices(prices map[string]ModelPrice) (map[string]ModelP
 }
 
 func (s *Store) SavePriceBook(prices map[string]ModelPrice, settings *PriceSyncSettings) (ModelPricesResponse, error) {
+	return s.SavePriceBookWithRevision(prices, settings, nil)
+}
+
+func (s *Store) SavePriceBookWithRevision(prices map[string]ModelPrice, settings *PriceSyncSettings, expectedRevision *uint64) (ModelPricesResponse, error) {
 	normalized, err := NormalizeModelPrices(CloneModelPrices(prices))
 	if err != nil {
 		return ModelPricesResponse{}, errs.WithStatus(400, "%v", err)
@@ -43,11 +48,17 @@ func (s *Store) SavePriceBook(prices map[string]ModelPrice, settings *PriceSyncS
 		}
 		settings = &normalizedSettings
 	}
-	resp := make(chan priceQueryResult, 1)
-	if err := s.send(savePricesCommand{prices: normalized, settings: settings, resp: resp}); err != nil {
+	var expectedCopy *uint64
+	if expectedRevision != nil {
+		value := *expectedRevision
+		expectedCopy = &value
+	}
+	result, err := requestStore(s, func(resp chan priceQueryResult) any {
+		return savePricesCommand{prices: normalized, settings: settings, expectedRevision: expectedCopy, resp: resp}
+	})
+	if err != nil {
 		return ModelPricesResponse{}, err
 	}
-	result := <-resp
 	return result.response, result.err
 }
 
@@ -60,20 +71,22 @@ func (s *Store) ApplyModelPriceSync(prices map[string]ModelPrice, settings Price
 	if err != nil {
 		return ModelPricesResponse{}, errs.WithStatus(400, "%v", err)
 	}
-	resp := make(chan priceQueryResult, 1)
-	if err := s.send(syncPricesCommand{prices: normalized, settings: normalizedSettings, metadata: metadata, expectedRevision: expectedRevision, resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan priceQueryResult) any {
+		return syncPricesCommand{prices: normalized, settings: normalizedSettings, metadata: metadata, expectedRevision: expectedRevision, resp: resp}
+	})
+	if err != nil {
 		return ModelPricesResponse{}, err
 	}
-	result := <-resp
 	return result.response, result.err
 }
 
 func (s *Store) ObservedModels() ([]string, error) {
-	resp := make(chan observedModelsResult, 1)
-	if err := s.send(observedModelsCommand{now: time.Now().UTC(), resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan observedModelsResult) any {
+		return observedModelsCommand{now: time.Now().UTC(), resp: resp}
+	})
+	if err != nil {
 		return nil, err
 	}
-	result := <-resp
 	return result.models, result.err
 }
 
@@ -88,7 +101,10 @@ func (a *storeActor) priceBookResponse() ModelPricesResponse {
 	}
 }
 
-func (a *storeActor) saveModelPrices(prices map[string]ModelPrice, settings *PriceSyncSettings) (ModelPricesResponse, error) {
+func (a *storeActor) saveModelPrices(prices map[string]ModelPrice, settings *PriceSyncSettings, expectedRevision *uint64) (ModelPricesResponse, error) {
+	if expectedRevision != nil && *expectedRevision != a.priceRevision {
+		return ModelPricesResponse{}, errs.WithStatus(409, "model prices changed before save (expected revision %d, current %d)", *expectedRevision, a.priceRevision)
+	}
 	next := make(map[string]ModelPrice, len(prices))
 	now := time.Now().UTC()
 	for model, price := range prices {

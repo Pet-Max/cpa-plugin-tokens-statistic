@@ -356,3 +356,46 @@ func TestPriceSaveDeletesEntriesByOmission(t *testing.T) {
 		t.Fatalf("omitted prices were retained: %+v", response.Prices)
 	}
 }
+
+func TestMatchModelsDevPricesImportsSpeedTiersAndAudioRates(t *testing.T) {
+	catalog := map[string]modelsDevProvider{
+		"anthropic": {
+			ID: "anthropic",
+			Models: map[string]modelsDevModel{
+				"claude-fast": {
+					Cost: &modelsDevCost{
+						Input:           5,
+						Output:          25,
+						CacheRead:       0.5,
+						CacheCreation:   6.25,
+						CacheCreation1h: 10,
+						InputAudio:      15,
+						Reasoning:       30,
+					},
+					Experimental: &modelsDevExperimental{
+						Modes: map[string]modelsDevMode{
+							"fast": {
+								Cost:     &modelsDevCost{Input: 30, Output: 150, CacheRead: 3, CacheCreation: 37.5},
+								Provider: modelsDevModeProvider{Body: modelsDevModeBody{Speed: "fast"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	res, err := matchModelsDevPrices(catalog, []string{"claude-fast"}, store.PriceSyncSettings{ProviderPriority: []string{"anthropic"}}, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := res.Prices["claude-fast"]
+	if p.CacheCreation1h != 10 || p.InputAudio != 15 || p.Reasoning != 30 {
+		t.Fatalf("extended rates = %+v", p)
+	}
+	if _, ok := p.ServiceTiers["fast"]; ok {
+		t.Fatalf("speed=fast must not leak into ServiceTiers: %+v", p.ServiceTiers)
+	}
+	if fast, ok := p.SpeedTiers["fast"]; !ok || fast.Input != 30 || fast.Output != 150 {
+		t.Fatalf("SpeedTiers[fast] = %+v", p.SpeedTiers)
+	}
+}

@@ -240,23 +240,237 @@ func (d *Dimensions) Reveal(decrypt DecryptFunc) {
 	d.APIKeyStatus = status
 }
 
+type ScopeCounters struct {
+	DisplayTokens                 *TokenTotals `json:"display_tokens,omitempty"`
+	Requests                      uint64       `json:"requests,omitempty"`
+	FailedRequests                uint64       `json:"failed_requests,omitempty"`
+	InputTokens                   uint64       `json:"input_tokens,omitempty"`
+	OutputTokens                  uint64       `json:"output_tokens,omitempty"`
+	ReasoningTokens               uint64       `json:"reasoning_tokens,omitempty"`
+	CachedTokens                  uint64       `json:"cached_tokens,omitempty"`
+	CacheReadTokens               uint64       `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens           uint64       `json:"cache_creation_tokens,omitempty"`
+	TotalTokens                   uint64       `json:"total_tokens,omitempty"`
+	TotalLatencyNS                uint64       `json:"total_latency_ns,omitempty"`
+	TotalTTFTNS                   uint64       `json:"total_ttft_ns,omitempty"`
+	LatencySamples                uint64       `json:"latency_samples,omitempty"`
+	TTFTSamples                   uint64       `json:"ttft_samples,omitempty"`
+	CanonicalClassifiedRequests   uint64       `json:"canonical_classified_requests,omitempty"`
+	CanonicalUnclassifiedRequests uint64       `json:"canonical_unclassified_requests,omitempty"`
+	CanonicalUncachedInputTokens  uint64       `json:"canonical_uncached_input_tokens,omitempty"`
+	CanonicalInputTotalTokens     uint64       `json:"canonical_input_total_tokens,omitempty"`
+	CanonicalCacheReadTokens      uint64       `json:"canonical_cache_read_tokens,omitempty"`
+	CanonicalCacheCreationTokens  uint64       `json:"canonical_cache_creation_tokens,omitempty"`
+	CanonicalCacheCreation5m      uint64       `json:"canonical_cache_creation_5m,omitempty"`
+	CanonicalCacheCreation30m     uint64       `json:"canonical_cache_creation_30m,omitempty"`
+	CanonicalCacheCreation1h      uint64       `json:"canonical_cache_creation_1h,omitempty"`
+	CanonicalCacheCreation12h     uint64       `json:"canonical_cache_creation_12h,omitempty"`
+	CanonicalNonReasoningOutput   uint64       `json:"canonical_non_reasoning_output,omitempty"`
+	CanonicalReasoningTokens      uint64       `json:"canonical_reasoning_tokens,omitempty"`
+	CanonicalOutputTotalTokens    uint64       `json:"canonical_output_total_tokens,omitempty"`
+	CanonicalTotalTokens          uint64       `json:"canonical_total_tokens,omitempty"`
+}
+
+func (s *ScopeCounters) add(other ScopeCounters) {
+	left, right := countersFromScope(*s), countersFromScope(other)
+	if left.hasDisplayAccounting() || right.hasDisplayAccounting() {
+		tokens := left.displayTokenTotals().add(right.displayTokenTotals())
+		s.DisplayTokens = &tokens
+	}
+	s.Requests = saturatingAdd(s.Requests, other.Requests)
+	s.FailedRequests = saturatingAdd(s.FailedRequests, other.FailedRequests)
+	s.InputTokens = saturatingAdd(s.InputTokens, other.InputTokens)
+	s.OutputTokens = saturatingAdd(s.OutputTokens, other.OutputTokens)
+	s.ReasoningTokens = saturatingAdd(s.ReasoningTokens, other.ReasoningTokens)
+	s.CachedTokens = saturatingAdd(s.CachedTokens, other.CachedTokens)
+	s.CacheReadTokens = saturatingAdd(s.CacheReadTokens, other.CacheReadTokens)
+	s.CacheCreationTokens = saturatingAdd(s.CacheCreationTokens, other.CacheCreationTokens)
+	s.TotalTokens = saturatingAdd(s.TotalTokens, other.TotalTokens)
+	s.TotalLatencyNS = saturatingAdd(s.TotalLatencyNS, other.TotalLatencyNS)
+	s.TotalTTFTNS = saturatingAdd(s.TotalTTFTNS, other.TotalTTFTNS)
+	s.LatencySamples = saturatingAdd(s.LatencySamples, other.LatencySamples)
+	s.TTFTSamples = saturatingAdd(s.TTFTSamples, other.TTFTSamples)
+	s.CanonicalClassifiedRequests = saturatingAdd(s.CanonicalClassifiedRequests, other.CanonicalClassifiedRequests)
+	s.CanonicalUnclassifiedRequests = saturatingAdd(s.CanonicalUnclassifiedRequests, other.CanonicalUnclassifiedRequests)
+	s.CanonicalUncachedInputTokens = saturatingAdd(s.CanonicalUncachedInputTokens, other.CanonicalUncachedInputTokens)
+	s.CanonicalInputTotalTokens = saturatingAdd(s.CanonicalInputTotalTokens, other.CanonicalInputTotalTokens)
+	s.CanonicalCacheReadTokens = saturatingAdd(s.CanonicalCacheReadTokens, other.CanonicalCacheReadTokens)
+	s.CanonicalCacheCreationTokens = saturatingAdd(s.CanonicalCacheCreationTokens, other.CanonicalCacheCreationTokens)
+	s.CanonicalCacheCreation5m = saturatingAdd(s.CanonicalCacheCreation5m, other.CanonicalCacheCreation5m)
+	s.CanonicalCacheCreation30m = saturatingAdd(s.CanonicalCacheCreation30m, other.CanonicalCacheCreation30m)
+	s.CanonicalCacheCreation1h = saturatingAdd(s.CanonicalCacheCreation1h, other.CanonicalCacheCreation1h)
+	s.CanonicalCacheCreation12h = saturatingAdd(s.CanonicalCacheCreation12h, other.CanonicalCacheCreation12h)
+	s.CanonicalNonReasoningOutput = saturatingAdd(s.CanonicalNonReasoningOutput, other.CanonicalNonReasoningOutput)
+	s.CanonicalReasoningTokens = saturatingAdd(s.CanonicalReasoningTokens, other.CanonicalReasoningTokens)
+	s.CanonicalOutputTotalTokens = saturatingAdd(s.CanonicalOutputTotalTokens, other.CanonicalOutputTotalTokens)
+	s.CanonicalTotalTokens = saturatingAdd(s.CanonicalTotalTokens, other.CanonicalTotalTokens)
+}
+
 type Counters struct {
-	Requests            uint64 `json:"requests"`
-	FailedRequests      uint64 `json:"failed_requests"`
-	InputTokens         uint64 `json:"input_tokens"`
-	OutputTokens        uint64 `json:"output_tokens"`
-	ReasoningTokens     uint64 `json:"reasoning_tokens"`
-	CachedTokens        uint64 `json:"cached_tokens"`
-	CacheReadTokens     uint64 `json:"cache_read_tokens"`
-	CacheCreationTokens uint64 `json:"cache_creation_tokens"`
-	TotalTokens         uint64 `json:"total_tokens"`
-	TotalLatencyNS      uint64 `json:"total_latency_ns"`
-	TotalTTFTNS         uint64 `json:"total_ttft_ns"`
-	LatencySamples      uint64 `json:"latency_samples"`
-	TTFTSamples         uint64 `json:"ttft_samples"`
+	DisplayTokens                 *TokenTotals   `json:"display_tokens,omitempty"`
+	Requests                      uint64         `json:"requests"`
+	FailedRequests                uint64         `json:"failed_requests"`
+	InputTokens                   uint64         `json:"input_tokens"`
+	OutputTokens                  uint64         `json:"output_tokens"`
+	ReasoningTokens               uint64         `json:"reasoning_tokens"`
+	CachedTokens                  uint64         `json:"cached_tokens"`
+	CacheReadTokens               uint64         `json:"cache_read_tokens"`
+	CacheCreationTokens           uint64         `json:"cache_creation_tokens"`
+	TotalTokens                   uint64         `json:"total_tokens"`
+	TotalLatencyNS                uint64         `json:"total_latency_ns"`
+	TotalTTFTNS                   uint64         `json:"total_ttft_ns"`
+	LatencySamples                uint64         `json:"latency_samples"`
+	TTFTSamples                   uint64         `json:"ttft_samples"`
+	CanonicalClassifiedRequests   uint64         `json:"canonical_classified_requests,omitempty"`
+	CanonicalUnclassifiedRequests uint64         `json:"canonical_unclassified_requests,omitempty"`
+	CanonicalUncachedInputTokens  uint64         `json:"canonical_uncached_input_tokens,omitempty"`
+	CanonicalInputTotalTokens     uint64         `json:"canonical_input_total_tokens,omitempty"`
+	CanonicalCacheReadTokens      uint64         `json:"canonical_cache_read_tokens,omitempty"`
+	CanonicalCacheCreationTokens  uint64         `json:"canonical_cache_creation_tokens,omitempty"`
+	CanonicalCacheCreation5m      uint64         `json:"canonical_cache_creation_5m,omitempty"`
+	CanonicalCacheCreation30m     uint64         `json:"canonical_cache_creation_30m,omitempty"`
+	CanonicalCacheCreation1h      uint64         `json:"canonical_cache_creation_1h,omitempty"`
+	CanonicalCacheCreation12h     uint64         `json:"canonical_cache_creation_12h,omitempty"`
+	CanonicalNonReasoningOutput   uint64         `json:"canonical_non_reasoning_output,omitempty"`
+	CanonicalReasoningTokens      uint64         `json:"canonical_reasoning_tokens,omitempty"`
+	CanonicalOutputTotalTokens    uint64         `json:"canonical_output_total_tokens,omitempty"`
+	CanonicalTotalTokens          uint64         `json:"canonical_total_tokens,omitempty"`
+	NonGenerate                   *ScopeCounters `json:"non_generate,omitempty"`
+}
+
+func (c Counters) toScopeCounters() *ScopeCounters {
+	return &ScopeCounters{
+		DisplayTokens:                 c.DisplayTokens,
+		Requests:                      c.Requests,
+		FailedRequests:                c.FailedRequests,
+		InputTokens:                   c.InputTokens,
+		OutputTokens:                  c.OutputTokens,
+		ReasoningTokens:               c.ReasoningTokens,
+		CachedTokens:                  c.CachedTokens,
+		CacheReadTokens:               c.CacheReadTokens,
+		CacheCreationTokens:           c.CacheCreationTokens,
+		TotalTokens:                   c.TotalTokens,
+		TotalLatencyNS:                c.TotalLatencyNS,
+		TotalTTFTNS:                   c.TotalTTFTNS,
+		LatencySamples:                c.LatencySamples,
+		TTFTSamples:                   c.TTFTSamples,
+		CanonicalClassifiedRequests:   c.CanonicalClassifiedRequests,
+		CanonicalUnclassifiedRequests: c.CanonicalUnclassifiedRequests,
+		CanonicalUncachedInputTokens:  c.CanonicalUncachedInputTokens,
+		CanonicalInputTotalTokens:     c.CanonicalInputTotalTokens,
+		CanonicalCacheReadTokens:      c.CanonicalCacheReadTokens,
+		CanonicalCacheCreationTokens:  c.CanonicalCacheCreationTokens,
+		CanonicalCacheCreation5m:      c.CanonicalCacheCreation5m,
+		CanonicalCacheCreation30m:     c.CanonicalCacheCreation30m,
+		CanonicalCacheCreation1h:      c.CanonicalCacheCreation1h,
+		CanonicalCacheCreation12h:     c.CanonicalCacheCreation12h,
+		CanonicalNonReasoningOutput:   c.CanonicalNonReasoningOutput,
+		CanonicalReasoningTokens:      c.CanonicalReasoningTokens,
+		CanonicalOutputTotalTokens:    c.CanonicalOutputTotalTokens,
+		CanonicalTotalTokens:          c.CanonicalTotalTokens,
+	}
+}
+
+func countersFromScope(s ScopeCounters) Counters {
+	return Counters{
+		DisplayTokens:                 s.DisplayTokens,
+		Requests:                      s.Requests,
+		FailedRequests:                s.FailedRequests,
+		InputTokens:                   s.InputTokens,
+		OutputTokens:                  s.OutputTokens,
+		ReasoningTokens:               s.ReasoningTokens,
+		CachedTokens:                  s.CachedTokens,
+		CacheReadTokens:               s.CacheReadTokens,
+		CacheCreationTokens:           s.CacheCreationTokens,
+		TotalTokens:                   s.TotalTokens,
+		TotalLatencyNS:                s.TotalLatencyNS,
+		TotalTTFTNS:                   s.TotalTTFTNS,
+		LatencySamples:                s.LatencySamples,
+		TTFTSamples:                   s.TTFTSamples,
+		CanonicalClassifiedRequests:   s.CanonicalClassifiedRequests,
+		CanonicalUnclassifiedRequests: s.CanonicalUnclassifiedRequests,
+		CanonicalUncachedInputTokens:  s.CanonicalUncachedInputTokens,
+		CanonicalInputTotalTokens:     s.CanonicalInputTotalTokens,
+		CanonicalCacheReadTokens:      s.CanonicalCacheReadTokens,
+		CanonicalCacheCreationTokens:  s.CanonicalCacheCreationTokens,
+		CanonicalCacheCreation5m:      s.CanonicalCacheCreation5m,
+		CanonicalCacheCreation30m:     s.CanonicalCacheCreation30m,
+		CanonicalCacheCreation1h:      s.CanonicalCacheCreation1h,
+		CanonicalCacheCreation12h:     s.CanonicalCacheCreation12h,
+		CanonicalNonReasoningOutput:   s.CanonicalNonReasoningOutput,
+		CanonicalReasoningTokens:      s.CanonicalReasoningTokens,
+		CanonicalOutputTotalTokens:    s.CanonicalOutputTotalTokens,
+		CanonicalTotalTokens:          s.CanonicalTotalTokens,
+	}
+}
+
+func saturatingSub(left, right uint64) uint64 {
+	if left <= right {
+		return 0
+	}
+	return left - right
+}
+
+// ForScope projects aggregate Counters onto "generate", "non_generate", or "all",
+// stripping the internal NonGenerate breakdown pointer from the returned value.
+func (c Counters) ForScope(scope string) Counters {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "all":
+		c.NonGenerate = nil
+		return c
+	case "non_generate":
+		if c.NonGenerate == nil {
+			return Counters{}
+		}
+		return countersFromScope(*c.NonGenerate)
+	default:
+		if c.NonGenerate == nil {
+			return c
+		}
+		ng := *c.NonGenerate
+		var display *TokenTotals
+		if c.hasDisplayAccounting() || countersFromScope(ng).hasDisplayAccounting() {
+			tokens := c.displayTokenTotals().sub(countersFromScope(ng).displayTokenTotals())
+			display = &tokens
+		}
+		return Counters{
+			DisplayTokens:                 display,
+			Requests:                      saturatingSub(c.Requests, ng.Requests),
+			FailedRequests:                saturatingSub(c.FailedRequests, ng.FailedRequests),
+			InputTokens:                   saturatingSub(c.InputTokens, ng.InputTokens),
+			OutputTokens:                  saturatingSub(c.OutputTokens, ng.OutputTokens),
+			ReasoningTokens:               saturatingSub(c.ReasoningTokens, ng.ReasoningTokens),
+			CachedTokens:                  saturatingSub(c.CachedTokens, ng.CachedTokens),
+			CacheReadTokens:               saturatingSub(c.CacheReadTokens, ng.CacheReadTokens),
+			CacheCreationTokens:           saturatingSub(c.CacheCreationTokens, ng.CacheCreationTokens),
+			TotalTokens:                   saturatingSub(c.TotalTokens, ng.TotalTokens),
+			TotalLatencyNS:                saturatingSub(c.TotalLatencyNS, ng.TotalLatencyNS),
+			TotalTTFTNS:                   saturatingSub(c.TotalTTFTNS, ng.TotalTTFTNS),
+			LatencySamples:                saturatingSub(c.LatencySamples, ng.LatencySamples),
+			TTFTSamples:                   saturatingSub(c.TTFTSamples, ng.TTFTSamples),
+			CanonicalClassifiedRequests:   saturatingSub(c.CanonicalClassifiedRequests, ng.CanonicalClassifiedRequests),
+			CanonicalUnclassifiedRequests: saturatingSub(c.CanonicalUnclassifiedRequests, ng.CanonicalUnclassifiedRequests),
+			CanonicalUncachedInputTokens:  saturatingSub(c.CanonicalUncachedInputTokens, ng.CanonicalUncachedInputTokens),
+			CanonicalInputTotalTokens:     saturatingSub(c.CanonicalInputTotalTokens, ng.CanonicalInputTotalTokens),
+			CanonicalCacheReadTokens:      saturatingSub(c.CanonicalCacheReadTokens, ng.CanonicalCacheReadTokens),
+			CanonicalCacheCreationTokens:  saturatingSub(c.CanonicalCacheCreationTokens, ng.CanonicalCacheCreationTokens),
+			CanonicalCacheCreation5m:      saturatingSub(c.CanonicalCacheCreation5m, ng.CanonicalCacheCreation5m),
+			CanonicalCacheCreation30m:     saturatingSub(c.CanonicalCacheCreation30m, ng.CanonicalCacheCreation30m),
+			CanonicalCacheCreation1h:      saturatingSub(c.CanonicalCacheCreation1h, ng.CanonicalCacheCreation1h),
+			CanonicalCacheCreation12h:     saturatingSub(c.CanonicalCacheCreation12h, ng.CanonicalCacheCreation12h),
+			CanonicalNonReasoningOutput:   saturatingSub(c.CanonicalNonReasoningOutput, ng.CanonicalNonReasoningOutput),
+			CanonicalReasoningTokens:      saturatingSub(c.CanonicalReasoningTokens, ng.CanonicalReasoningTokens),
+			CanonicalOutputTotalTokens:    saturatingSub(c.CanonicalOutputTotalTokens, ng.CanonicalOutputTotalTokens),
+			CanonicalTotalTokens:          saturatingSub(c.CanonicalTotalTokens, ng.CanonicalTotalTokens),
+		}
+	}
 }
 
 func (c *Counters) add(other Counters) {
+	if c.hasDisplayAccounting() || other.hasDisplayAccounting() {
+		tokens := c.displayTokenTotals().add(other.displayTokenTotals())
+		c.DisplayTokens = &tokens
+	}
 	c.Requests = saturatingAdd(c.Requests, other.Requests)
 	c.FailedRequests = saturatingAdd(c.FailedRequests, other.FailedRequests)
 	c.InputTokens = saturatingAdd(c.InputTokens, other.InputTokens)
@@ -270,6 +484,29 @@ func (c *Counters) add(other Counters) {
 	c.TotalTTFTNS = saturatingAdd(c.TotalTTFTNS, other.TotalTTFTNS)
 	c.LatencySamples = saturatingAdd(c.LatencySamples, other.LatencySamples)
 	c.TTFTSamples = saturatingAdd(c.TTFTSamples, other.TTFTSamples)
+	c.CanonicalClassifiedRequests = saturatingAdd(c.CanonicalClassifiedRequests, other.CanonicalClassifiedRequests)
+	c.CanonicalUnclassifiedRequests = saturatingAdd(c.CanonicalUnclassifiedRequests, other.CanonicalUnclassifiedRequests)
+	c.CanonicalUncachedInputTokens = saturatingAdd(c.CanonicalUncachedInputTokens, other.CanonicalUncachedInputTokens)
+	c.CanonicalInputTotalTokens = saturatingAdd(c.CanonicalInputTotalTokens, other.CanonicalInputTotalTokens)
+	c.CanonicalCacheReadTokens = saturatingAdd(c.CanonicalCacheReadTokens, other.CanonicalCacheReadTokens)
+	c.CanonicalCacheCreationTokens = saturatingAdd(c.CanonicalCacheCreationTokens, other.CanonicalCacheCreationTokens)
+	c.CanonicalCacheCreation5m = saturatingAdd(c.CanonicalCacheCreation5m, other.CanonicalCacheCreation5m)
+	c.CanonicalCacheCreation30m = saturatingAdd(c.CanonicalCacheCreation30m, other.CanonicalCacheCreation30m)
+	c.CanonicalCacheCreation1h = saturatingAdd(c.CanonicalCacheCreation1h, other.CanonicalCacheCreation1h)
+	c.CanonicalCacheCreation12h = saturatingAdd(c.CanonicalCacheCreation12h, other.CanonicalCacheCreation12h)
+	c.CanonicalNonReasoningOutput = saturatingAdd(c.CanonicalNonReasoningOutput, other.CanonicalNonReasoningOutput)
+	c.CanonicalReasoningTokens = saturatingAdd(c.CanonicalReasoningTokens, other.CanonicalReasoningTokens)
+	c.CanonicalOutputTotalTokens = saturatingAdd(c.CanonicalOutputTotalTokens, other.CanonicalOutputTotalTokens)
+	c.CanonicalTotalTokens = saturatingAdd(c.CanonicalTotalTokens, other.CanonicalTotalTokens)
+	if other.NonGenerate != nil {
+		// Copy-on-write prevents map value copies from sharing mutable NonGenerate state.
+		var merged ScopeCounters
+		if c.NonGenerate != nil {
+			merged = *c.NonGenerate
+		}
+		merged.add(*other.NonGenerate)
+		c.NonGenerate = &merged
+	}
 }
 
 func (c Counters) averageLatencyNS() uint64 {
@@ -296,7 +533,37 @@ func countersForUsage(usage Usage) Counters {
 		result.TotalTTFTNS = usage.TTFTNS
 		result.TTFTSamples = 1
 	}
+	canonical := resolveUsageAccounting(usage)
+	applyCanonicalToCounters(&result, canonical)
+	if usage.NonGenerate {
+		result.NonGenerate = result.toScopeCounters()
+	}
 	return result
+}
+
+func applyCanonicalToCounters(c *Counters, canonical CanonicalUsage) {
+	if c == nil || c.Requests == 0 {
+		return
+	}
+	tokens := tokensForAccounting(*c, canonical)
+	c.DisplayTokens = &tokens
+	if canonical.Status == AccountingStatusClassified {
+		c.CanonicalClassifiedRequests = saturatingAdd(c.CanonicalClassifiedRequests, c.Requests)
+		c.CanonicalUncachedInputTokens = saturatingAdd(c.CanonicalUncachedInputTokens, canonical.UncachedInputTokens)
+		c.CanonicalInputTotalTokens = saturatingAdd(c.CanonicalInputTotalTokens, canonical.InputTotalTokens)
+		c.CanonicalCacheReadTokens = saturatingAdd(c.CanonicalCacheReadTokens, canonical.CacheReadTokens)
+		c.CanonicalCacheCreationTokens = saturatingAdd(c.CanonicalCacheCreationTokens, canonical.CacheCreationTokens)
+		c.CanonicalCacheCreation5m = saturatingAdd(c.CanonicalCacheCreation5m, canonical.CacheCreation5mTokens)
+		c.CanonicalCacheCreation30m = saturatingAdd(c.CanonicalCacheCreation30m, canonical.CacheCreation30mTokens)
+		c.CanonicalCacheCreation1h = saturatingAdd(c.CanonicalCacheCreation1h, canonical.CacheCreation1hTokens)
+		c.CanonicalCacheCreation12h = saturatingAdd(c.CanonicalCacheCreation12h, canonical.CacheCreation12hTokens)
+		c.CanonicalNonReasoningOutput = saturatingAdd(c.CanonicalNonReasoningOutput, canonical.NonReasoningOutputTokens)
+		c.CanonicalReasoningTokens = saturatingAdd(c.CanonicalReasoningTokens, canonical.ReasoningTokens)
+		c.CanonicalOutputTotalTokens = saturatingAdd(c.CanonicalOutputTotalTokens, canonical.OutputTotalTokens)
+		c.CanonicalTotalTokens = saturatingAdd(c.CanonicalTotalTokens, canonical.TotalTokens)
+		return
+	}
+	c.CanonicalUnclassifiedRequests = saturatingAdd(c.CanonicalUnclassifiedRequests, c.Requests)
 }
 
 func saturatingAdd(left, right uint64) uint64 {
@@ -314,8 +581,10 @@ type aggregateKey struct {
 type GroupStats struct {
 	Dimensions
 	Counters
-	AverageLatencyNS uint64 `json:"average_latency_ns"`
-	AverageTTFTNS    uint64 `json:"average_ttft_ns"`
+	AverageLatencyNS uint64       `json:"average_latency_ns"`
+	AverageTTFTNS    uint64       `json:"average_ttft_ns"`
+	EstimatedCost    *CostAmounts `json:"estimated_cost,omitempty"`
+	PriceSources     []string     `json:"price_sources,omitempty"`
 }
 
 // ModelStats is the compact per-model aggregate used by the initial dashboard
@@ -337,6 +606,8 @@ type ModelStats struct {
 // accounting-aware cache-rate sums alongside request and token counters.
 type SeriesPoint struct {
 	Hour                 string `json:"hour"`
+	BucketStart          string `json:"bucket_start,omitempty"`
+	BucketEnd            string `json:"bucket_end,omitempty"`
 	CacheRateNumerator   uint64 `json:"cache_rate_numerator"`
 	CacheRateDenominator uint64 `json:"cache_rate_denominator"`
 	Counters
@@ -347,6 +618,8 @@ type SeriesPoint struct {
 // retaining prompt contents.
 type ModelSeriesPoint struct {
 	Hour                 string `json:"hour"`
+	BucketStart          string `json:"bucket_start,omitempty"`
+	BucketEnd            string `json:"bucket_end,omitempty"`
 	Model                string `json:"model"`
 	CacheRateNumerator   uint64 `json:"cache_rate_numerator"`
 	CacheRateDenominator uint64 `json:"cache_rate_denominator"`
@@ -354,8 +627,8 @@ type ModelSeriesPoint struct {
 }
 
 // seriesBucket accumulates time-bucket counters together with accounting-aware
-// cache-rate numerators and denominators, ignoring unknown providers during add
-// and preserving exact sums when pre-classified buckets are merged.
+// cache-rate numerators and denominators. Unresolved accounting is excluded;
+// resolved buckets retain their exact sums regardless of provider name.
 type seriesBucket struct {
 	counters             Counters
 	cacheRateNumerator   uint64
@@ -364,11 +637,9 @@ type seriesBucket struct {
 
 func (b *seriesBucket) add(counters Counters, dimensions Dimensions) {
 	b.counters.add(counters)
-	if kind, known := cacheAccountingForDimensions(dimensions); known {
-		if num, den, ok := cacheRateParts(kind, counters); ok {
-			b.cacheRateNumerator = saturatingAdd(b.cacheRateNumerator, num)
-			b.cacheRateDenominator = saturatingAdd(b.cacheRateDenominator, den)
-		}
+	if num, den, ok := aggregateCacheRateParts(dimensions, counters); ok {
+		b.cacheRateNumerator = saturatingAdd(b.cacheRateNumerator, num)
+		b.cacheRateDenominator = saturatingAdd(b.cacheRateDenominator, den)
 	}
 }
 
@@ -381,51 +652,67 @@ func (b *seriesBucket) merge(counters Counters, numerator, denominator uint64) {
 }
 
 type StatsResponse struct {
-	SchemaVersion uint32             `json:"schema_version"`
-	GeneratedAt   time.Time          `json:"generated_at"`
-	Range         string             `json:"range"`
-	RetainedSince time.Time          `json:"retained_since"`
-	LastUsed      time.Time          `json:"last_used"`
-	Summary       Counters           `json:"summary"`
-	Groups        []GroupStats       `json:"groups"`
-	Series        []SeriesPoint      `json:"series"`
-	ModelSeries   []ModelSeriesPoint `json:"model_series"`
-	Sources       []string           `json:"sources"`
-	AllModels     []string           `json:"all_models"`
-	APIKeys       []APIKeyOption     `json:"api_keys,omitempty"`
+	SchemaVersion     uint32             `json:"schema_version"`
+	GeneratedAt       time.Time          `json:"generated_at"`
+	Range             string             `json:"range"`
+	Scope             string             `json:"scope,omitempty"`
+	PriceBookRevision uint64             `json:"price_book_revision,omitempty"`
+	HighWater         uint64             `json:"high_water,omitempty"`
+	DataGeneration    uint64             `json:"data_generation,omitempty"`
+	RetainedSince     time.Time          `json:"retained_since"`
+	LastUsed          time.Time          `json:"last_used"`
+	Summary           Counters           `json:"summary"`
+	Groups            []GroupStats       `json:"groups"`
+	Series            []SeriesPoint      `json:"series"`
+	ModelSeries       []ModelSeriesPoint `json:"model_series"`
+	Sources           []string           `json:"sources"`
+	AllModels         []string           `json:"all_models"`
+	APIKeys           []APIKeyOption     `json:"api_keys,omitempty"`
 }
 
 // InitialStatsResponse excludes dimension rows and per-model time points so the
 // dashboard can render its first screen without parsing the largest payloads.
 type InitialStatsResponse struct {
-	SchemaVersion uint32         `json:"schema_version"`
-	GeneratedAt   time.Time      `json:"generated_at"`
-	Range         string         `json:"range"`
-	RetainedSince time.Time      `json:"retained_since"`
-	LastUsed      time.Time      `json:"last_used"`
-	BucketSeconds uint64         `json:"bucket_seconds"`
-	Summary       Counters       `json:"summary"`
-	Models        []ModelStats   `json:"models"`
-	Series        []SeriesPoint  `json:"series"`
-	Sources       []string       `json:"sources"`
-	AllModels     []string       `json:"all_models"`
-	APIKeys       []APIKeyOption `json:"api_keys,omitempty"`
+	SchemaVersion     uint32         `json:"schema_version"`
+	GeneratedAt       time.Time      `json:"generated_at"`
+	Range             string         `json:"range"`
+	Scope             string         `json:"scope,omitempty"`
+	TZName            string         `json:"tz_name,omitempty"`
+	PriceBookRevision uint64         `json:"price_book_revision,omitempty"`
+	HighWater         uint64         `json:"high_water,omitempty"`
+	DataGeneration    uint64         `json:"data_generation,omitempty"`
+	RetainedSince     time.Time      `json:"retained_since"`
+	LastUsed          time.Time      `json:"last_used"`
+	BucketSeconds     uint64         `json:"bucket_seconds"`
+	Summary           Counters       `json:"summary"`
+	Models            []ModelStats   `json:"models"`
+	Series            []SeriesPoint  `json:"series"`
+	Sources           []string       `json:"sources"`
+	AllModels         []string       `json:"all_models"`
+	APIKeys           []APIKeyOption `json:"api_keys,omitempty"`
 }
 
 type StatsTrendResponse struct {
 	SchemaVersion uint32             `json:"schema_version"`
 	GeneratedAt   time.Time          `json:"generated_at"`
 	Range         string             `json:"range"`
+	Scope         string             `json:"scope,omitempty"`
+	TZName        string             `json:"tz_name,omitempty"`
+	HighWater     uint64             `json:"high_water,omitempty"`
 	BucketSeconds uint64             `json:"bucket_seconds"`
 	ModelSeries   []ModelSeriesPoint `json:"model_series"`
 }
 
 type GroupStatsPage struct {
-	SchemaVersion uint32       `json:"schema_version"`
-	GeneratedAt   time.Time    `json:"generated_at"`
-	Range         string       `json:"range"`
-	Items         []GroupStats `json:"items"`
-	Total         int          `json:"total"`
+	SchemaVersion     uint32       `json:"schema_version"`
+	GeneratedAt       time.Time    `json:"generated_at"`
+	Range             string       `json:"range"`
+	Scope             string       `json:"scope,omitempty"`
+	PriceBookRevision uint64       `json:"price_book_revision,omitempty"`
+	HighWater         uint64       `json:"high_water,omitempty"`
+	DataGeneration    uint64       `json:"data_generation,omitempty"`
+	Items             []GroupStats `json:"items"`
+	Total             int          `json:"total"`
 }
 
 type APIKeyOption struct {
@@ -495,6 +782,11 @@ func buildStatsForRange(data map[aggregateKey]Counters, since, lastUsed time.Tim
 }
 
 func buildStatsForRangeWithFilter(data map[aggregateKey]Counters, since, lastUsed time.Time, queryRange Range, filter Filter, now time.Time, apiKeyCiphertexts map[string]string, spec GroupSpec) StatsResponse {
+	return buildStatsWithOptions(data, since, lastUsed, queryRange, filter, now, apiKeyCiphertexts, spec, QueryOptions{Scope: ScopeGenerate})
+}
+
+func buildStatsWithOptions(data map[aggregateKey]Counters, since, lastUsed time.Time, queryRange Range, filter Filter, now time.Time, apiKeyCiphertexts map[string]string, spec GroupSpec, opts QueryOptions) StatsResponse {
+	scope := opts.normalizedScope()
 	groups := make(map[Dimensions]Counters)
 	series := make(map[int64]seriesBucket)
 	modelSeries := make(map[struct {
@@ -510,12 +802,16 @@ func buildStatsForRangeWithFilter(data map[aggregateKey]Counters, since, lastUse
 	catalogFilter := filter
 	catalogFilter.Source = ""
 	catalogFilter.Model = ""
-	for key, counters := range data {
+	for key, rawCounters := range data {
 		bucketTime := time.Unix(key.Hour, 0).UTC()
 		if !queryRange.Start.IsZero() && bucketTime.Before(queryRange.Start) {
 			continue
 		}
 		if !queryRange.End.IsZero() && !bucketTime.Before(queryRange.End) {
+			continue
+		}
+		counters := rawCounters.ForScope(scope).ForDisplay()
+		if counters.Requests == 0 {
 			continue
 		}
 		dimensions := SanitizeDimensionsSource(key.Dimensions)
@@ -581,8 +877,12 @@ func buildStatsForRangeWithFilter(data map[aggregateKey]Counters, since, lastUse
 	points := make([]SeriesPoint, 0, len(hours))
 	for _, hour := range hours {
 		bucket := series[hour]
+		startISO := time.Unix(hour, 0).UTC().Format(time.RFC3339)
+		endISO := time.Unix(hour+60, 0).UTC().Format(time.RFC3339)
 		points = append(points, SeriesPoint{
-			Hour:                 time.Unix(hour, 0).UTC().Format(time.RFC3339),
+			Hour:                 startISO,
+			BucketStart:          startISO,
+			BucketEnd:            endISO,
 			CacheRateNumerator:   bucket.cacheRateNumerator,
 			CacheRateDenominator: bucket.cacheRateDenominator,
 			Counters:             bucket.counters,
@@ -605,8 +905,12 @@ func buildStatsForRangeWithFilter(data map[aggregateKey]Counters, since, lastUse
 	modelPoints := make([]ModelSeriesPoint, 0, len(modelKeys))
 	for _, key := range modelKeys {
 		bucket := modelSeries[key]
+		startISO := time.Unix(key.Hour, 0).UTC().Format(time.RFC3339)
+		endISO := time.Unix(key.Hour+60, 0).UTC().Format(time.RFC3339)
 		modelPoints = append(modelPoints, ModelSeriesPoint{
-			Hour:                 time.Unix(key.Hour, 0).UTC().Format(time.RFC3339),
+			Hour:                 startISO,
+			BucketStart:          startISO,
+			BucketEnd:            endISO,
 			Model:                key.Model,
 			CacheRateNumerator:   bucket.cacheRateNumerator,
 			CacheRateDenominator: bucket.cacheRateDenominator,
@@ -629,6 +933,7 @@ func buildStatsForRangeWithFilter(data map[aggregateKey]Counters, since, lastUse
 		SchemaVersion: 1,
 		GeneratedAt:   now.UTC(),
 		Range:         queryRange.Name,
+		Scope:         scope,
 		RetainedSince: since.UTC(),
 		LastUsed:      lastUsed.UTC(),
 		Summary:       summary,
@@ -751,17 +1056,55 @@ func ModelFilterMatches(requested, model string) bool {
 	return model == "" && (requested == LegacyUntitledModelName || requested == untitledModelFilter)
 }
 
-func sortedCompactSeries(series map[int64]seriesBucket) []SeriesPoint {
-	keys := make([]int64, 0, len(series))
+type bucketIntervalKey struct {
+	start int64
+	end   int64
+}
+
+func resolveCalendarBucketStrategy(queryRange Range, since, now time.Time, granularity string, opts QueryOptions) (uint64, string, *time.Location) {
+	bucketSeconds := bucketSecondsForGranularity(queryRange, since, now, granularity)
+	loc := opts.resolvedLocation()
+	hasExplicitLoc := strings.TrimSpace(opts.TZName) != "" || opts.TZMinutes != 0 || (opts.Location != nil && opts.Location != time.UTC)
+	span := rangeSpan(queryRange, since, now)
+	switch granularity {
+	case "week", "month":
+		return bucketSeconds, granularity, loc
+	case "minute":
+		if span > 0 && span <= maxMinuteGranularitySpan {
+			return bucketSeconds, "minute", loc
+		}
+	case "hour":
+		if span > 0 && span <= maxHourGranularitySpan && (hasExplicitLoc || bucketSeconds == 3600) {
+			return bucketSeconds, "hour", loc
+		}
+	case "day":
+		if span > 0 && span <= maxDayGranularitySpan && (hasExplicitLoc || bucketSeconds == 86400) {
+			return bucketSeconds, "day", loc
+		}
+	}
+	return bucketSeconds, "", loc
+}
+
+func sortedCompactSeriesIntervals(series map[bucketIntervalKey]seriesBucket) []SeriesPoint {
+	keys := make([]bucketIntervalKey, 0, len(series))
 	for key := range series {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].start != keys[j].start {
+			return keys[i].start < keys[j].start
+		}
+		return keys[i].end < keys[j].end
+	})
 	points := make([]SeriesPoint, 0, len(keys))
 	for _, key := range keys {
 		bucket := series[key]
+		startISO := time.Unix(key.start, 0).UTC().Format(time.RFC3339)
+		endISO := time.Unix(key.end, 0).UTC().Format(time.RFC3339)
 		points = append(points, SeriesPoint{
-			Hour:                 time.Unix(key, 0).UTC().Format(time.RFC3339),
+			Hour:                 startISO,
+			BucketStart:          startISO,
+			BucketEnd:            endISO,
 			CacheRateNumerator:   bucket.cacheRateNumerator,
 			CacheRateDenominator: bucket.cacheRateDenominator,
 			Counters:             bucket.counters,
@@ -784,11 +1127,9 @@ type compactModelAggregate struct {
 
 func (a *compactModelAggregate) add(counters Counters, provider, executor string) {
 	a.counters.add(counters)
-	if kind, known := cacheAccountingForDimensions(Dimensions{Provider: provider, ExecutorType: executor}); known {
-		if num, den, ok := cacheRateParts(kind, counters); ok {
-			a.cacheRateNumerator = saturatingAdd(a.cacheRateNumerator, num)
-			a.cacheRateDenominator = saturatingAdd(a.cacheRateDenominator, den)
-		}
+	if num, den, ok := aggregateCacheRateParts(Dimensions{Provider: provider, ExecutorType: executor}, counters); ok {
+		a.cacheRateNumerator = saturatingAdd(a.cacheRateNumerator, num)
+		a.cacheRateDenominator = saturatingAdd(a.cacheRateDenominator, den)
 	}
 	if provider != "" {
 		if a.providers == nil {
@@ -841,18 +1182,27 @@ func sortedCompactModels(models map[string]compactModelAggregate) []ModelStats {
 }
 
 func initialStatsFromFullWithGranularity(stats StatsResponse, queryRange Range, granularity string) InitialStatsResponse {
-	bucketSeconds := bucketSecondsForGranularity(queryRange, stats.RetainedSince, stats.GeneratedAt, granularity)
-	series := make(map[int64]seriesBucket)
+	return initialStatsFromFullWithGranularityAndLocation(stats, queryRange, granularity, nil)
+}
+
+func initialStatsFromFullWithGranularityAndLocation(stats StatsResponse, queryRange Range, granularity string, loc *time.Location) InitialStatsResponse {
+	tzName := ""
+	if loc != nil && loc != time.UTC {
+		tzName = loc.String()
+	}
+	bucketSeconds, calGranularity, resolvedLoc := resolveCalendarBucketStrategy(queryRange, stats.RetainedSince, stats.GeneratedAt, granularity, QueryOptions{TZName: tzName, Location: loc})
+	series := make(map[bucketIntervalKey]seriesBucket)
 	models := make(map[string]compactModelAggregate)
 	for _, point := range stats.Series {
 		timestamp, err := time.Parse(time.RFC3339, point.Hour)
 		if err != nil {
 			continue
 		}
-		bucket := compactBucket(timestamp.Unix(), bucketSeconds)
-		value := series[bucket]
+		bStart, bEnd := calendarBucket(timestamp, calGranularity, resolvedLoc, bucketSeconds)
+		bKey := bucketIntervalKey{start: bStart, end: bEnd}
+		value := series[bKey]
 		value.merge(point.Counters, point.CacheRateNumerator, point.CacheRateDenominator)
-		series[bucket] = value
+		series[bKey] = value
 	}
 	for _, group := range stats.Groups {
 		model := CompactModelName(group.Model)
@@ -864,12 +1214,14 @@ func initialStatsFromFullWithGranularity(stats StatsResponse, queryRange Range, 
 		SchemaVersion: 2,
 		GeneratedAt:   stats.GeneratedAt,
 		Range:         stats.Range,
+		Scope:         stats.Scope,
+		TZName:        tzName,
 		RetainedSince: stats.RetainedSince,
 		LastUsed:      stats.LastUsed,
 		BucketSeconds: bucketSeconds,
 		Summary:       stats.Summary,
 		Models:        sortedCompactModels(models),
-		Series:        sortedCompactSeries(series),
+		Series:        sortedCompactSeriesIntervals(series),
 		Sources:       stats.Sources,
 		AllModels:     stats.AllModels,
 		APIKeys:       stats.APIKeys,
@@ -877,9 +1229,17 @@ func initialStatsFromFullWithGranularity(stats StatsResponse, queryRange Range, 
 }
 
 func trendStatsFromFullWithGranularity(stats StatsResponse, queryRange Range, granularity string) StatsTrendResponse {
-	bucketSeconds := bucketSecondsForGranularity(queryRange, stats.RetainedSince, stats.GeneratedAt, granularity)
+	return trendStatsFromFullWithGranularityAndLocation(stats, queryRange, granularity, nil)
+}
+
+func trendStatsFromFullWithGranularityAndLocation(stats StatsResponse, queryRange Range, granularity string, loc *time.Location) StatsTrendResponse {
+	tzName := ""
+	if loc != nil && loc != time.UTC {
+		tzName = loc.String()
+	}
+	bucketSeconds, calGranularity, resolvedLoc := resolveCalendarBucketStrategy(queryRange, stats.RetainedSince, stats.GeneratedAt, granularity, QueryOptions{TZName: tzName, Location: loc})
 	series := make(map[struct {
-		bucket int64
+		bucket bucketIntervalKey
 		model  string
 	}]seriesBucket)
 	for _, point := range stats.ModelSeries {
@@ -887,39 +1247,44 @@ func trendStatsFromFullWithGranularity(stats StatsResponse, queryRange Range, gr
 		if err != nil {
 			continue
 		}
+		bStart, bEnd := calendarBucket(timestamp, calGranularity, resolvedLoc, bucketSeconds)
 		key := struct {
-			bucket int64
+			bucket bucketIntervalKey
 			model  string
-		}{bucket: compactBucket(timestamp.Unix(), bucketSeconds), model: CompactModelName(point.Model)}
+		}{bucket: bucketIntervalKey{start: bStart, end: bEnd}, model: CompactModelName(point.Model)}
 		value := series[key]
 		value.merge(point.Counters, point.CacheRateNumerator, point.CacheRateDenominator)
 		series[key] = value
 	}
 	keys := make([]struct {
-		bucket int64
+		bucket bucketIntervalKey
 		model  string
 	}, 0, len(series))
 	for key := range series {
 		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].bucket != keys[j].bucket {
-			return keys[i].bucket < keys[j].bucket
+		if keys[i].bucket.start != keys[j].bucket.start {
+			return keys[i].bucket.start < keys[j].bucket.start
 		}
 		return keys[i].model < keys[j].model
 	})
 	points := make([]ModelSeriesPoint, 0, len(keys))
 	for _, key := range keys {
 		bucket := series[key]
+		startISO := time.Unix(key.bucket.start, 0).UTC().Format(time.RFC3339)
+		endISO := time.Unix(key.bucket.end, 0).UTC().Format(time.RFC3339)
 		points = append(points, ModelSeriesPoint{
-			Hour:                 time.Unix(key.bucket, 0).UTC().Format(time.RFC3339),
+			Hour:                 startISO,
+			BucketStart:          startISO,
+			BucketEnd:            endISO,
 			Model:                key.model,
 			CacheRateNumerator:   bucket.cacheRateNumerator,
 			CacheRateDenominator: bucket.cacheRateDenominator,
 			Counters:             bucket.counters,
 		})
 	}
-	return StatsTrendResponse{SchemaVersion: 2, GeneratedAt: stats.GeneratedAt, Range: stats.Range, BucketSeconds: bucketSeconds, ModelSeries: points}
+	return StatsTrendResponse{SchemaVersion: 2, GeneratedAt: stats.GeneratedAt, Range: stats.Range, Scope: stats.Scope, TZName: tzName, BucketSeconds: bucketSeconds, ModelSeries: points}
 }
 
 func sortedStatsAPIKeys(refs map[string]struct{}, ciphertexts map[string]string) []APIKeyOption {
@@ -933,8 +1298,13 @@ func sortedStatsAPIKeys(refs map[string]struct{}, ciphertexts map[string]string)
 }
 
 func buildInitialStatsForRangeWithGranularity(data map[aggregateKey]Counters, since, lastUsed time.Time, queryRange Range, filter Filter, now time.Time, apiKeyCiphertexts map[string]string, granularity string) InitialStatsResponse {
-	bucketSeconds := bucketSecondsForGranularity(queryRange, since, now, granularity)
-	series := make(map[int64]seriesBucket)
+	return buildInitialStatsWithOptions(data, since, lastUsed, queryRange, filter, now, apiKeyCiphertexts, granularity, QueryOptions{Scope: ScopeGenerate})
+}
+
+func buildInitialStatsWithOptions(data map[aggregateKey]Counters, since, lastUsed time.Time, queryRange Range, filter Filter, now time.Time, apiKeyCiphertexts map[string]string, granularity string, opts QueryOptions) InitialStatsResponse {
+	scope := opts.normalizedScope()
+	bucketSeconds, calGranularity, loc := resolveCalendarBucketStrategy(queryRange, since, now, granularity, opts)
+	series := make(map[bucketIntervalKey]seriesBucket)
 	models := make(map[string]compactModelAggregate)
 	sources := make(map[string]struct{})
 	apiKeyRefs := make(map[string]struct{})
@@ -945,9 +1315,13 @@ func buildInitialStatsForRangeWithGranularity(data map[aggregateKey]Counters, si
 	catalogFilter.Source = ""
 	catalogFilter.Model = ""
 	summary := Counters{}
-	for key, counters := range data {
+	for key, rawCounters := range data {
 		bucketTime := time.Unix(key.Hour, 0).UTC()
 		if (!queryRange.Start.IsZero() && bucketTime.Before(queryRange.Start)) || (!queryRange.End.IsZero() && !bucketTime.Before(queryRange.End)) {
+			continue
+		}
+		counters := rawCounters.ForScope(scope).ForDisplay()
+		if counters.Requests == 0 {
 			continue
 		}
 		dimensions := SanitizeDimensionsSource(key.Dimensions)
@@ -965,10 +1339,11 @@ func buildInitialStatsForRangeWithGranularity(data map[aggregateKey]Counters, si
 		if !filter.matches(dimensions) {
 			continue
 		}
-		seriesKey := compactBucket(key.Hour, bucketSeconds)
-		point := series[seriesKey]
+		bStart, bEnd := calendarBucket(bucketTime, calGranularity, loc, bucketSeconds)
+		sKey := bucketIntervalKey{start: bStart, end: bEnd}
+		point := series[sKey]
 		point.add(counters, dimensions)
-		series[seriesKey] = point
+		series[sKey] = point
 		model := CompactModelName(dimensions.Model)
 		value := models[model]
 		value.add(counters, dimensions.Provider, dimensions.ExecutorType)
@@ -980,7 +1355,7 @@ func buildInitialStatsForRangeWithGranularity(data map[aggregateKey]Counters, si
 		sourceValues = append(sourceValues, source)
 	}
 	sort.Strings(sourceValues)
-	return InitialStatsResponse{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, RetainedSince: since.UTC(), LastUsed: lastUsed.UTC(), BucketSeconds: bucketSeconds, Summary: summary, Models: sortedCompactModels(models), Series: sortedCompactSeries(series), Sources: sourceValues, AllModels: sortedStringSet(allModels), APIKeys: sortedStatsAPIKeys(apiKeyRefs, apiKeyCiphertexts)}
+	return InitialStatsResponse{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, Scope: scope, TZName: opts.TZName, RetainedSince: since.UTC(), LastUsed: lastUsed.UTC(), BucketSeconds: bucketSeconds, Summary: summary, Models: sortedCompactModels(models), Series: sortedCompactSeriesIntervals(series), Sources: sourceValues, AllModels: sortedStringSet(allModels), APIKeys: sortedStatsAPIKeys(apiKeyRefs, apiKeyCiphertexts)}
 }
 
 func sortedStringSet(values map[string]struct{}) []string {
@@ -993,12 +1368,17 @@ func sortedStringSet(values map[string]struct{}) []string {
 }
 
 func buildStatsTrendForRangeWithGranularity(data map[aggregateKey]Counters, since time.Time, queryRange Range, filter Filter, now time.Time, granularity string) StatsTrendResponse {
-	bucketSeconds := bucketSecondsForGranularity(queryRange, since, now, granularity)
+	return buildStatsTrendWithOptions(data, since, queryRange, filter, now, granularity, QueryOptions{Scope: ScopeGenerate})
+}
+
+func buildStatsTrendWithOptions(data map[aggregateKey]Counters, since time.Time, queryRange Range, filter Filter, now time.Time, granularity string, opts QueryOptions) StatsTrendResponse {
+	scope := opts.normalizedScope()
+	bucketSeconds, calGranularity, loc := resolveCalendarBucketStrategy(queryRange, since, now, granularity, opts)
 	series := make(map[struct {
-		bucket int64
+		bucket bucketIntervalKey
 		model  string
 	}]seriesBucket)
-	for key, counters := range data {
+	for key, rawCounters := range data {
 		bucketTime := time.Unix(key.Hour, 0).UTC()
 		if (!queryRange.Start.IsZero() && bucketTime.Before(queryRange.Start)) || (!queryRange.End.IsZero() && !bucketTime.Before(queryRange.End)) {
 			continue
@@ -1007,50 +1387,68 @@ func buildStatsTrendForRangeWithGranularity(data map[aggregateKey]Counters, sinc
 		if !filter.matches(dimensions) {
 			continue
 		}
+		counters := rawCounters.ForScope(scope).ForDisplay()
+		if counters.Requests == 0 {
+			continue
+		}
+		bStart, bEnd := calendarBucket(bucketTime, calGranularity, loc, bucketSeconds)
 		modelKey := struct {
-			bucket int64
+			bucket bucketIntervalKey
 			model  string
-		}{bucket: compactBucket(key.Hour, bucketSeconds), model: CompactModelName(dimensions.Model)}
+		}{bucket: bucketIntervalKey{start: bStart, end: bEnd}, model: CompactModelName(dimensions.Model)}
 		point := series[modelKey]
 		point.add(counters, dimensions)
 		series[modelKey] = point
 	}
 	keys := make([]struct {
-		bucket int64
+		bucket bucketIntervalKey
 		model  string
 	}, 0, len(series))
 	for key := range series {
 		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].bucket != keys[j].bucket {
-			return keys[i].bucket < keys[j].bucket
+		if keys[i].bucket.start != keys[j].bucket.start {
+			return keys[i].bucket.start < keys[j].bucket.start
 		}
 		return keys[i].model < keys[j].model
 	})
 	points := make([]ModelSeriesPoint, 0, len(keys))
 	for _, key := range keys {
 		bucket := series[key]
+		startISO := time.Unix(key.bucket.start, 0).UTC().Format(time.RFC3339)
+		endISO := time.Unix(key.bucket.end, 0).UTC().Format(time.RFC3339)
 		points = append(points, ModelSeriesPoint{
-			Hour:                 time.Unix(key.bucket, 0).UTC().Format(time.RFC3339),
+			Hour:                 startISO,
+			BucketStart:          startISO,
+			BucketEnd:            endISO,
 			Model:                key.model,
 			CacheRateNumerator:   bucket.cacheRateNumerator,
 			CacheRateDenominator: bucket.cacheRateDenominator,
 			Counters:             bucket.counters,
 		})
 	}
-	return StatsTrendResponse{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, BucketSeconds: bucketSeconds, ModelSeries: points}
+	return StatsTrendResponse{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, Scope: scope, TZName: opts.TZName, BucketSeconds: bucketSeconds, ModelSeries: points}
 }
 
 func buildGroupsForRange(data map[aggregateKey]Counters, queryRange Range, filter Filter, now time.Time, apiKeyCiphertexts map[string]string, spec GroupSpec) GroupStatsPage {
+	return buildGroupsWithOptions(data, queryRange, filter, now, apiKeyCiphertexts, spec, QueryOptions{Scope: ScopeGenerate})
+}
+
+func buildGroupsWithOptions(data map[aggregateKey]Counters, queryRange Range, filter Filter, now time.Time, apiKeyCiphertexts map[string]string, spec GroupSpec, opts QueryOptions) GroupStatsPage {
+	scope := opts.normalizedScope()
 	groups := make(map[Dimensions]Counters)
-	for key, counters := range data {
+	for key, rawCounters := range data {
 		bucketTime := time.Unix(key.Hour, 0).UTC()
 		if (!queryRange.Start.IsZero() && bucketTime.Before(queryRange.Start)) || (!queryRange.End.IsZero() && !bucketTime.Before(queryRange.End)) {
 			continue
 		}
 		dimensions := SanitizeDimensionsSource(key.Dimensions)
 		if !filter.matches(dimensions) {
+			continue
+		}
+		counters := rawCounters.ForScope(scope).ForDisplay()
+		if counters.Requests == 0 {
 			continue
 		}
 		identity := groupIdentity(dimensions, spec)
@@ -1071,7 +1469,7 @@ func buildGroupsForRange(data map[aggregateKey]Counters, queryRange Range, filte
 		}
 		return CompareDimensions(items[i].Dimensions, items[j].Dimensions) < 0
 	})
-	return GroupStatsPage{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, Items: items, Total: len(items)}
+	return GroupStatsPage{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, Scope: scope, Items: items, Total: len(items)}
 }
 
 func queryCutoff(value string, now time.Time) (string, time.Time, error) {

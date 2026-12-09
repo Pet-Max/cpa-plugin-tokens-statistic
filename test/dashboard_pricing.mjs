@@ -71,6 +71,19 @@ const host = startDashboardServer({
       response.end(JSON.stringify({ ...base, total: 3, items: base.items.slice(0, 1), limit: 1 }));
       return true;
     }
+    if (url.pathname === `${managementBase}/stats/groups`) {
+      const priced = capturedPut.some((p) => p.prices && p.prices['pricing-browser-model']);
+      const groups = defaultFixtures({ model: 'pricing-browser-model' }).statsGroups;
+      const estimatedCost = priced
+        ? { requests: 2, priced_requests: 2, unpriced_requests: 0, coverage: 'complete', input_usd: 0.5, output_usd: 0.73, cache_read_usd: 0, cache_creation_usd: 0, total_usd: 1.23 }
+        : { requests: 2, priced_requests: 0, unpriced_requests: 2, coverage: 'unpriced', input_usd: 0, output_usd: 0, cache_read_usd: 0, cache_creation_usd: 0, total_usd: 0 };
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        ...groups,
+        items: groups.items.map((group) => ({ ...group, estimated_cost: estimatedCost, price_sources: priced ? ['manual'] : [] })),
+      }));
+      return true;
+    }
     if (url.pathname === `${managementBase}/costs`) {
       const priced = capturedPut.some((p) => p.prices && p.prices['pricing-browser-model']);
       response.writeHead(200, { 'content-type': 'application/json' });

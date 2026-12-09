@@ -29,9 +29,8 @@ const (
 	apiKeyCipherVersionV1 byte = 1
 	apiKeyCipherVersionV2 byte = 2
 	apiKeyCipherVersion        = apiKeyCipherVersionV1
-	// DefaultSecret is the shipped default management secret. A context
-	// derived from it stays functional but is flagged so the dashboard can
-	// warn that anyone holding the database file can decrypt stored keys.
+	// DefaultSecret is the default test secret for API key encryption and indexing.
+	// Contexts derived from this public value are flagged for dashboard warnings.
 	DefaultSecret = "123456"
 	// HashVersion names the fingerprint algorithm recorded with every stored
 	// crypto generation.

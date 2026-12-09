@@ -88,3 +88,75 @@ func TestCloseReleasesWhenActorAlreadyExited(t *testing.T) {
 		t.Fatal("Close deadlocked while the actor loop was already gone")
 	}
 }
+
+func TestPostPanicQueuedAndLateCallersFailFast(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "panic-fast.db")
+	db, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	actor := &storeActor{
+		db: db,
+		config: config.Config{
+			RetentionDays:  30,
+			FlushInterval:  time.Hour,
+			FlushBatchSize: 100,
+			SyncOnRecord:   true,
+		},
+		data:  make(map[aggregateKey]Counters),
+		dirty: make(map[aggregateKey]struct{}),
+		since: now,
+	}
+	actor.panicHook = func() { panic("boom-fast") }
+	st := &Store{
+		commands:    make(chan any, 2),
+		done:        make(chan struct{}),
+		costCache:   make(map[costCacheKey]CostResponse),
+		costFlights: make(map[costCacheKey]*costFlight),
+	}
+	go st.run(actor)
+
+	first := make(chan error, 1)
+	go func() {
+		first <- st.Record(Usage{Dimensions: Dimensions{Provider: "test", Model: "m"}, RequestedAt: now, Counters: Counters{Requests: 1}})
+	}()
+	select {
+	case err := <-first:
+		if err == nil || !strings.Contains(err.Error(), "store actor panic") {
+			t.Fatalf("first error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Record hung")
+	}
+	<-st.done
+
+	lateErr := make(chan error, 1)
+	go func() {
+		lateErr <- st.Record(Usage{Dimensions: Dimensions{Provider: "test", Model: "m"}, RequestedAt: now, Counters: Counters{Requests: 1}})
+	}()
+	select {
+	case err := <-lateErr:
+		if err == nil || !strings.Contains(err.Error(), "store actor panic") {
+			t.Fatalf("late Record error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("late Record hung after actor panic")
+	}
+
+	costErr := make(chan error, 1)
+	go func() {
+		_, err := st.QueryCostsByFilter(Range{Name: "24h"}, Filter{})
+		costErr <- err
+	}()
+	select {
+	case err := <-costErr:
+		if err == nil || !strings.Contains(err.Error(), "store actor panic") {
+			t.Fatalf("late QueryCostsByFilter error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("QueryCostsByFilter hung after actor panic")
+	}
+
+	_ = st.Close()
+}

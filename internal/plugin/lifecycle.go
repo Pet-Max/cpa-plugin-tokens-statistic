@@ -18,12 +18,12 @@ import (
 
 // version is set at build time with:
 // -X github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin.version=<version>
-var version = "0.5.2"
+var version = "0.6.0"
 
 // maxSupportedRPCSchema is intentionally independent from the SDK's latest
 // schema. Future hosts may negotiate down to this verified contract without
 // the plugin claiming support for semantics it has not implemented.
-const maxSupportedRPCSchema uint32 = 3
+const maxSupportedRPCSchema uint32 = 6
 
 type lifecycleRequest struct {
 	ConfigYAML    []byte `json:"config_yaml"`
@@ -107,21 +107,25 @@ func (r *pluginRuntime) applyConfig(config config.Config) error {
 	currentConfig := r.config
 	r.mu.RUnlock()
 
-	if current != nil && currentConfig.DataPath == config.DataPath {
+	if current != nil && !current.IsClosed() && currentConfig.DataPath == config.DataPath {
 		r.mu.Lock()
-		defer r.mu.Unlock()
 		if r.store != current || r.config.DataPath != config.DataPath {
+			r.mu.Unlock()
 			return errors.New("plugin storage changed during reconfiguration")
 		}
-		if err := current.ReconfigureWithCrypto(config, crypto); err != nil {
+		if err := current.ReconfigureWithCrypto(config, crypto); err == nil {
+			generation, generations := current.APIKeyCryptoState()
+			r.config = config
+			r.crypto = crypto
+			r.apiKeyGeneration = generation
+			r.apiKeyGenerations = generations
+			r.mu.Unlock()
+			return nil
+		} else if !errors.Is(err, store.ErrStoreClosed) {
+			r.mu.Unlock()
 			return err
 		}
-		generation, generations := current.APIKeyCryptoState()
-		r.config = config
-		r.crypto = crypto
-		r.apiKeyGeneration = generation
-		r.apiKeyGenerations = generations
-		return nil
+		r.mu.Unlock()
 	}
 
 	next, err := store.OpenWithCrypto(config, crypto)
@@ -159,7 +163,11 @@ func (r *pluginRuntime) handleUsage(raw []byte) (map[string]any, error) {
 	if generation == 0 && crypto.Enabled {
 		generation, _ = r.store.APIKeyCryptoState()
 	}
-	plainKey := usage.Dimensions.APIKey
+	plainKey := usage.RawAPIKey
+	if plainKey == "" {
+		plainKey = usage.Dimensions.APIKey
+	}
+	usage.RawAPIKey = ""
 	if plainKey != "" && crypto.Enabled {
 		if generation == 0 {
 			return nil, errors.New("API key tracking has no active crypto generation")
@@ -174,11 +182,12 @@ func (r *pluginRuntime) handleUsage(raw []byte) (map[string]any, error) {
 		usage.Dimensions.APIKey = ciphertext
 		usage.Dimensions.APIKeyStatus = ""
 	} else {
+		identityStatus := usage.Dimensions.APIKeyStatus
 		usage.Dimensions.APIKey = ""
 		usage.Dimensions.APIKeyHash = ""
 		usage.Dimensions.APIKeyGeneration = 0
-		usage.Dimensions.APIKeyStatus = ""
-		if crypto.Enabled {
+		usage.Dimensions.APIKeyStatus = identityStatus
+		if crypto.Enabled && identityStatus == "" {
 			usage.Dimensions.APIKeyStatus = apikey.StatusSourceMissing
 		}
 	}

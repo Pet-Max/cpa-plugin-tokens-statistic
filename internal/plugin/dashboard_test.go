@@ -241,10 +241,9 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`function exportPNG()`,
 		`'request-details-'+range+'.csv'`,
 		`'model-details-'+range+'.csv'`,
-		`function csvMoney(`,
 		`function csvCurrency(`,
 		`function csvHeadersFor(`,
-		`async function buildModelDetailsCsv(`,
+		`function buildModelDetailsCsv(`,
 		`id="exportBackup"`,
 		`var backupURL=managementBase+'/backup'`,
 		`var restoreURL=managementBase+'/restore'`,
@@ -404,10 +403,10 @@ func TestDashboardRefreshPreservesTrendZoom(t *testing.T) {
 func TestDashboardRefreshRetainsMatchingCostSnapshot(t *testing.T) {
 	html := dashboardHTML
 	for _, required := range []string{
-		"currentCosts=null,costQuery='',costLoadError=''",
-		"render(initial,costQuery===query?currentCosts:null)",
-		"costQuery=query;costLoadError='';render(currentData,costs);",
-		"costLoadError=error.message;render(currentData,costQuery===query?currentCosts:null);",
+		"currentCosts=null,costLoadError=''",
+		"render(initial,retainedCosts)",
+		"costScope=currentScope;costPending=false;costLoadError='';render(currentData,costs);",
+		"costLoadError=error.message;render(currentData,retainedCosts);",
 	} {
 		if !strings.Contains(html, required) {
 			t.Fatalf("dashboard refresh must retain matching cost data until its replacement arrives: %q", required)
@@ -415,21 +414,14 @@ func TestDashboardRefreshRetainsMatchingCostSnapshot(t *testing.T) {
 	}
 }
 
-func TestDashboardRefreshKeepsCostSnapshotDuringRollingRangeRefresh(t *testing.T) {
-	html := dashboardHTML
-	for _, required := range []string{
-		"function clearErrors(){text('error','');costLoadError='';}",
-		"var costLoading=false,baseRender=render,baseRenderVisuals=renderVisuals",
-		"if(!costs&&currentCosts){costLoading=!costLoadError;costs=currentCosts;}",
-		"t('status.costRefreshing')",
-		"t('status.costRefreshFailed')",
-	} {
-		if !strings.Contains(html, required) {
-			t.Fatalf("dashboard must retain the previous cost snapshot during refresh: %q", required)
+func TestDashboardRefreshHasSingleCostStateOwner(t *testing.T) {
+	for _, required := range []string{"var retainedCosts=costScope===currentScope?currentCosts:null;costPending=true;", "costSequence!==costLoadSequence", "status.costRefreshing", "status.costRefreshFailed"} {
+		if !strings.Contains(dashboardHTML, required) {
+			t.Fatalf("missing refresh guard: %s", required)
 		}
 	}
-	if strings.Contains(html, "currentCosts=null,costQuery='',costLoadError='',costLoading") {
-		t.Fatal("dashboard cost state must not clear the cost snapshot on refresh")
+	if strings.Contains(dashboardHTML, "baseRender=render") {
+		t.Fatal("duplicate render cost owner")
 	}
 }
 
@@ -556,6 +548,12 @@ func TestDashboardAnalysisSeriesRenderContract(t *testing.T) {
 		`function analysisSegments(list)`,
 		`class:'analysis-line'+(metric.kind==='percent'?' percent':(metric.kind==='count'?' count':''))`,
 		`.analysis-line.count{stroke-width:2}`,
+		`.analysis-symbol{fill:var(--bg-primary);stroke-width:1.8;pointer-events:none}`,
+		`function analysisShowsAllSymbols(slot){return Number.isFinite(slot)&&slot>=18;}`,
+		`var symbolPlotW=Math.max(40,width-left-latencyAxisW-percentAxisW),showAllSymbols=analysisShowsAllSymbols(symbolPlotW/windowSize),symbolFragment=document.createDocumentFragment();`,
+		`symbolFragment.appendChild(svgNode('circle',{cx:pt.x,cy:pt.y,r:3,stroke:metric.color,class:'analysis-symbol'}));`,
+		`dataFragment.appendChild(symbolFragment);`,
+		`y:top-6,width:Math.max(4,slot*(binEnd-h)),height:plotH+12,class:'bar-hit'`,
 		// latency recolored to violet in both themes
 		`--metric-latency:#8b5cf6`,
 		`--metric-latency:#a78bfa`,
@@ -567,11 +565,19 @@ func TestDashboardAnalysisSeriesRenderContract(t *testing.T) {
 	if strings.Contains(dashboardHTML, "'fill-opacity'") {
 		t.Fatal("analysis chart still renders area fills; token series must be plain lines")
 	}
+	for _, forbidden := range []string{`series.length<=36`, `series.length>36`, `r:3.4`, `r:1.4`, `r:2.4`, `analysisShowAllSymbols`} {
+		if strings.Contains(dashboardHTML, forbidden) {
+			t.Fatalf("analysis chart still contains obsolete symbol code %q", forbidden)
+		}
+	}
 	// PNG export mirrors the analysis series rendering on canvas.
 	for _, required := range []string{
 		`if(metric.key==='requests'){var barZone=tokenVisible?chartH*0.35:chartH,barW=Math.max(3.2,Math.min(18,slot*0.52)),barRx=Math.min(3,barW/2),barAlpha=tokenVisible?.35:.8;`,
 		`var lineWidth=metric.kind==='percent'?2:(metric.kind==='count'?2:2.5);`,
 		`function canvasSmooth(ctx,pts)`,
+		`var showAllSymbols=analysisShowsAllSymbols(slot),symbolDraws=[];`,
+		`ctx.setLineDash([]);ctx.globalAlpha=1;ctx.lineWidth=1.8;ctx.fillStyle=symbolFill;`,
+		`ctx.arc(sym.x,sym.y,3,0,Math.PI*2);ctx.fill();ctx.stroke();`,
 	} {
 		if !strings.Contains(dashboardHTML, required) {
 			t.Fatalf("dashboard missing analysis export render contract %q", required)
@@ -645,6 +651,7 @@ equal(rate({provider:'openai',input_tokens:100,cache_read_tokens:30,cache_creati
 equal(rate({provider:'gemini',input_tokens:100,cache_read_tokens:30,cache_creation_tokens:0,cached_tokens:0}),30,'separate read-only');
 equal(rate({provider:'gemini',input_tokens:100,cache_read_tokens:30,cache_creation_tokens:10,cached_tokens:0}),30,'separate read plus creation');
 equal(rate({provider:'claude',input_tokens:10,cache_read_tokens:80,cache_creation_tokens:10,cached_tokens:0}),80,'independent read plus creation');
+equal(rate({provider:'claude',input_tokens:100,cache_read_tokens:80,cache_creation_tokens:10,cached_tokens:80,accounting:{status:'classified',cache_included_in_input:false,input_total_tokens:100}}),80,'canonical context is not expanded twice');
 equal(rate({provider:'unknown',input_tokens:100,cache_read_tokens:30,cache_creation_tokens:0,cached_tokens:0}),null,'unknown provider');
 var items=[
   {sequence:1,provider:'openai',input_tokens:100,cache_read_tokens:25,cache_creation_tokens:0,cached_tokens:0},
@@ -799,11 +806,11 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`mappings`,
 		`last_sync`,
 		`source:'models.dev'`,
-		`api(savePricesURL,{method:'PUT',headers:{'Content-Type':'application/json','Authorization':'Bearer '+managementKey},body:JSON.stringify({prices:next,sync_settings:settings})`,
+		`api(savePricesURL,{method:'PUT',headers:{'Content-Type':'application/json','Authorization':'Bearer '+managementKey},body:JSON.stringify({prices:next,sync_settings:settings,expected_revision:priceBookRevision})`,
 		`api(syncPricesURL,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+managementKey},body:JSON.stringify({source:'models.dev',models:models,sync_settings:settings})`,
 		`value*Number(exchangeRate.rate||0)`,
 		`formatTokenTotal(summary.total_tokens)`,
-		`renderVisuals();await loadRequests();return responses`,
+		`await Promise.all([loadGroups(statsSeq,query),loadRequests()].map`,
 		`function finishPricingDialogClose(token)`,
 		`function closePricingDialog(restoreFocus)`,
 		`function openPricing()`,
@@ -1955,7 +1962,7 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 
 	// Seven-locale parity: every catalog must carry exactly the zh-CN key set,
 	// in the same order, with non-blank values and identical {var} placeholder
-	// sets; CSV headers stay 26 columns with the five USD columns; zh-TW keeps
+	// sets; CSV headers contain 28 columns with the five USD columns; zh-TW keeps
 	// the Taiwan-traditional vocabulary baseline (the banned simplified-
 	// conversion terms are enumerated in twBanned below); and the dashboard
 	// HTML wires the i18n hooks for the auth gate, key dialogs and the CLI
@@ -2041,8 +2048,8 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		}
 		for _, headerKey := range []string{"export.csvHeaders", "export.modelCsvHeaders"} {
 			columns := strings.Split(catalog[headerKey], ",")
-			if len(columns) != 26 {
-				t.Fatalf("locale %s %s has %d columns, want 26", code, headerKey, len(columns))
+			if len(columns) != 28 {
+				t.Fatalf("locale %s %s has %d columns, want 28", code, headerKey, len(columns))
 			}
 			for _, usd := range []string{"Input USD", "Output USD", "Cache Read USD", "Cache Creation USD", "Total USD"} {
 				found := false
@@ -2230,5 +2237,149 @@ func TestDashboardAnalysisHasZoomScrollbar(t *testing.T) {
 		if !strings.Contains(html, required) {
 			t.Fatalf("dashboard missing analysis zoom scrollbar contract %q", required)
 		}
+	}
+}
+
+func TestDashboardRollingCostsExecution(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js unavailable")
+	}
+	htmlPath := filepath.Join(t.TempDir(), "dashboard.html")
+	if err := os.WriteFile(htmlPath, []byte(dashboardHTML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, filepath.Join("..", "..", "test", "dashboard_cost_refresh.mjs"), htmlPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rolling cost refresh: %v\n%s", err, out)
+	}
+}
+
+func TestDashboardAccountingContractsAndNodeExecution(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not available")
+	}
+	for _, required := range []string{
+		`function initializeScopeFilter()`,
+		`select.id='scopeFilter'`,
+		`params.set('scope',selectedScope)`,
+		`params.set('tz_name',tzName)`,
+		`var extendedRateKeys=`,
+		`function cloneTierScheduleMap(raw)`,
+		`function groupCostOf(group)`,
+		`function groupPriceSourcesText(group)`,
+		`function groupPriceSourcesCsv(group)`,
+		`point.bucket_start||point.hour`,
+		`info.stamp+3600000`,
+		`canvasText(ctx,compact(max*(4-axisTick)/4)`,
+		`canvasText(ctx,point.label`,
+	} {
+		if !strings.Contains(dashboardHTML, required) {
+			t.Fatalf("dashboard missing accounting contract %q", required)
+		}
+	}
+
+	extract := func(startMarker, endMarker string) string {
+		start := strings.Index(dashboardHTML, startMarker)
+		if start < 0 {
+			t.Fatalf("missing start marker %q", startMarker)
+		}
+		end := strings.Index(dashboardHTML[start:], endMarker)
+		if end < 0 {
+			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
+		}
+		return dashboardHTML[start : start+end]
+	}
+
+	ratesSlice := extract("function cleanRate(value){", "// The status line carries live statistics")
+	cacheSlice := extract("function cacheCounter(point,key)", "function renderRequestHeaders()")
+	bucketSlice := extract("function bucketInfo(value,granularity)", "function continuousBuckets(")
+	editSlice := extract("function collectEditEntry(name){", "function clonePricesMap()")
+
+	script := `
+var formatterLocale='en-US',displayCurrency='USD',exchangeRate=null,prices=Object.create(null),currentCosts=null,hiddenModels=new Set(),selectedModel='';
+var requestSortKey='time',requestSortDirection='desc',priceEditCurrent='gpt-5';
+function modelName(v){return v&&String(v).trim()?String(v):'untitled';}
+function t(k,vals){
+  if(k==='locale.listSeparator')return ', ';
+  if(k==='pricing.reportedCostNote')return 'Upstream reported '+vals.value;
+  if(k==='pricing.reasoningCostNote')return 'Reasoning '+vals.value;
+  if(k==='pricing.cache1hCostNote')return '1h Cache '+vals.value;
+  if(k==='pricing.speedTierNote')return 'Speed '+vals.value;
+  if(k==='pricing.partialCoverage')return 'Partial ('+vals.missing+')';
+  if(k==='pricing.groupCostBreakdown')return 'In '+vals.input+' Out '+vals.output+' Read '+vals.cacheRead+' Write '+vals.cacheCreation;
+  if(k==='pricing.costBreakdown')return vals.mode+':'+vals.tier;
+  if(k==='pricing.noCost')return 'no cost';
+  if(k==='pricing.unpriced')return 'unpriced';
+  if(k==='weekLabel')return 'wk';
+  return k;
+}
+function fmt(n){return String(n);}
+function money(v){return '$'+Number(v||0).toFixed(4);}
+function pad2(v){return String(v).padStart(2,'0');}
+function md(d){return (d.getMonth()+1)+'/'+d.getDate();}
+function hm(d){return pad2(d.getHours())+':'+pad2(d.getMinutes());}
+function dateKey(d){return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate());}
+var document={getElementById:function(id){
+  var map={priceEditInput:{value:'2.5'},priceEditOutput:{value:'10'},priceEditCacheRead:{value:'0.25'},priceEditCacheWrite:{value:'3.125'},priceEditTiersEnabled:{checked:true}};
+  return map[id]||{value:'',checked:false};
+},querySelectorAll:function(){return [{querySelector:function(cls){
+  var m={'.tier-threshold':{value:'200000'},'.tier-input':{value:'5'},'.tier-output':{value:'20'},'.tier-cache-read':{value:'0.5'},'.tier-cache-creation':{value:'6.25'}};
+  return m[cls];
+}}];}};
+` + ratesSlice + cacheSlice + bucketSlice + editSlice + `
+function assert(cond,msg){if(!cond)throw new Error(msg);}
+
+// 1. Extended pricing preservation across applyPrices -> priceFor -> collectEditEntry.
+applyPrices({
+  'gpt-5': {
+    input: 1.25, output: 10, cache_read: 0.125, cache_creation: 1.5,
+    cache_creation_1h: 2.0, input_audio: 15, output_audio: 40, reasoning: 12,
+    service_tiers: { priority: { input: 2.5, output: 20, cache_read: 0.25, cache_creation: 3, cache_creation_1h: 4 } },
+    speed_tiers: { fast: { input: 3.75, output: 30, cache_read: 0.375, cache_creation: 4.5, reasoning: 36 } },
+    context_tiers: [{ threshold: 200000, input: 4, output: 18, cache_read: 0.4, cache_creation: 5, reasoning: 22 }],
+    source: 'models.dev'
+  }
+});
+var saved = collectEditEntry('gpt-5');
+assert(saved.input === 2.5, 'edited input rate updated');
+assert(saved.cache_creation_1h === 2.0, 'top-level cache_creation_1h preserved');
+assert(saved.input_audio === 15 && saved.output_audio === 40 && saved.reasoning === 12, 'audio & reasoning rates preserved');
+assert(saved.speed_tiers.fast && saved.speed_tiers.fast.reasoning === 36, 'speed_tiers preserved cleanly');
+assert(saved.service_tiers.priority && saved.service_tiers.priority.cache_creation_1h === 4, 'service_tiers preserved cleanly');
+assert(saved.context_tiers[0].reasoning === 22, 'context tier extended rate preserved');
+assert(cloneTierScheduleMap(JSON.parse('{"__proto__":{"input":99},"fast":{"input":3}}')).__proto__ === Object.prototype, '__proto__ stripped in cloneTierScheduleMap');
+
+// 2. Per-group backend cost & partial coverage & tier formatting.
+currentCosts = { models: [{ model: 'gpt-5', requests: 2, priced_requests: 2, unpriced_requests: 0, input_usd: 9, output_usd: 0, cache_read_usd: 0, cache_creation_usd: 0, total_usd: 9 }] };
+var g1 = { model: 'gpt-5', estimated_cost: { priced_requests: 1, unpriced_requests: 0, input_usd: 1, output_usd: 2, cache_read_usd: 0, cache_creation_usd: 0, total_usd: 3, reasoning_usd: 0.5, reported_cost_usd: 4.2, coverage: 'complete' }, price_sources: ['models.dev (priority)'] };
+assert(groupCostOf(g1).total_usd === 3, 'uses the backend cost for this group');
+assert(groupCostOf({model:'gpt-5'}) === null, 'missing group cost must not reuse the model total');
+assert(groupCostOf(null) === null, 'missing group has no estimated cost');
+assert(groupCostOf({model:'gpt-5',estimated_cost:{requests:1,priced_requests:0,unpriced_requests:1,total_usd:0}}).priced_requests === 0, 'unpriced group must not reuse a priced model total');
+assert(costIsPartial({priced_requests:0,unpriced_requests:2,coverage:'unpriced'}), 'a wholly unpriced summary is not a complete estimate');
+assert(groupPriceSourcesText(g1) === 'models.dev (priority)', 'uses group.price_sources');
+assert(groupCostBreakdownTitle(g1.estimated_cost).includes('Upstream reported $4.2000'), 'surfaces reported_cost_usd note without mutating total');
+assert(formatTierDisplay({ effective_service_tier: 'priority', speed: 'fast' }) === 'priority (fast)', 'formats tier with speed cleanly');
+assert(formatTierDisplay({ billing_service_tier: 'priority', effective_service_tier: 'standard', service_tier: 'auto' }) === 'priority', 'response billing tier precedes requested tier');
+
+// 3. Canonical cache accounting on custom/unknown provider + unclassified rejection.
+var customClassified = { provider: 'unknown', executor_type: 'custom-gateway', input_tokens: 100, cache_read_tokens: 40, cache_creation_tokens: 0, cached_tokens: 40, accounting: { status: 'classified', cache_included_in_input: true } };
+assert(cacheHitRateForPoint(customClassified) === 40, 'classified unknown provider calculates exact cache rate');
+var customUnclassified = { provider: 'unknown', executor_type: 'custom-gateway', input_tokens: 100, cache_read_tokens: 40, cache_creation_tokens: 0, cached_tokens: 40, accounting: { status: 'unclassified' } };
+assert(cacheHitRateForPoint(customUnclassified) === null, 'unclassified request refuses to guess cache rate');
+
+// 4. DST fall-back hour keys & +1h step never collide.
+var b1 = bucketInfo('2026-11-01T05:00:00Z', 'hour');
+var b2 = nextBucketInfo(b1, 'hour');
+assert(b1.stamp !== b2.stamp && b2.stamp - b1.stamp === 3600000, 'hour nextBucketInfo steps 3600s physically');
+assert(b1.key !== b2.key, 'hour bucket keys remain distinct across DST fall-back');
+`
+	cmd := exec.Command(node, "-")
+	cmd.Env = append(os.Environ(), "TZ=America/New_York")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("accounting node execution check failed: %v\n%s", err, out)
 	}
 }

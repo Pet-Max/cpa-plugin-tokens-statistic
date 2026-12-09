@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     json[response.len] = '\0';
     plugin.free_buffer(response.ptr, response.len);
 
-    if (strstr(json, "\"ok\":true") == NULL || strstr(json, "\"schema_version\":3") == NULL || strstr(json, "\"usage_plugin\":true") == NULL || strstr(json, "\"management_api\":true") == NULL) {
+    if (strstr(json, "\"ok\":true") == NULL || strstr(json, "\"schema_version\":6") == NULL || strstr(json, "\"usage_plugin\":true") == NULL || strstr(json, "\"management_api\":true") == NULL) {
         fprintf(stderr, "unexpected registration response: %s\n", json);
         free(json);
         plugin.shutdown();

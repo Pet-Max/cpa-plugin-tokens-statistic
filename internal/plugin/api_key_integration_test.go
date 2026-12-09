@@ -37,6 +37,7 @@ func TestAPIKeyTrackingRedactionRevealFilteringAndBackup(t *testing.T) {
 			statsTrendPath:   "/v0/management/plugins/test/stats/trends",
 			statsGroupsPath:  "/v0/management/plugins/test/stats/groups",
 			requestsPath:     "/v0/management/plugins/test/requests",
+			exportPath:       "/v0/management/plugins/test/export",
 			costsPath:        "/v0/management/plugins/test/costs",
 			apiKeyInfoPath:   "/v0/management/plugins/test/api-key-info",
 		},
@@ -51,6 +52,7 @@ func TestAPIKeyTrackingRedactionRevealFilteringAndBackup(t *testing.T) {
 			Model:       "model-" + key[len(key)-4:],
 			Source:      "cli",
 			APIKey:      key,
+			Generate:    true,
 			RequestedAt: time.Now().UTC().Add(time.Duration(index-3) * time.Second),
 			Detail: pluginapi.UsageDetail{
 				InputTokens:  int64(index + 1),
@@ -187,8 +189,18 @@ func TestAPIKeyTrackingRedactionRevealFilteringAndBackup(t *testing.T) {
 	if filteredCosts.StatusCode != http.StatusOK || json.Unmarshal(filteredCosts.Body, &costs) != nil || costs.Summary.Requests != 2 {
 		t.Fatalf("filtered costs: status=%d body=%s", filteredCosts.StatusCode, filteredCosts.Body)
 	}
+	filteredExport := call(runtime.routes.exportPath, filterQuery)
+	var exported store.ExportSnapshot
+	if filteredExport.StatusCode != http.StatusOK || json.Unmarshal(filteredExport.Body, &exported) != nil || len(exported.Requests) != 2 || len(exported.Groups) != 1 {
+		t.Fatalf("filtered export: status=%d body=%s", filteredExport.StatusCode, filteredExport.Body)
+	}
+	for _, item := range exported.Requests {
+		if item.APIKey != keyA || item.APIKeyRef != refA || item.APIKeyStatus != apikey.StatusAvailable || item.Extended != nil || item.RawTokens != nil {
+			t.Fatalf("export identity or projection: %+v", item)
+		}
+	}
 
-	for _, path := range []string{runtime.routes.statsPath, runtime.routes.statsInitialPath, runtime.routes.statsTrendPath, runtime.routes.statsGroupsPath, runtime.routes.requestsPath, runtime.routes.costsPath} {
+	for _, path := range []string{runtime.routes.statsPath, runtime.routes.statsInitialPath, runtime.routes.statsTrendPath, runtime.routes.statsGroupsPath, runtime.routes.requestsPath, runtime.routes.costsPath, runtime.routes.exportPath} {
 		if response := call(path, filterQuery); response.StatusCode != http.StatusOK {
 			t.Fatalf("ref filter %s status = %d body=%s", path, response.StatusCode, response.Body)
 		}
@@ -251,6 +263,7 @@ func TestRepeatedAPIKeyRefsUnionAcrossStatsRequestsAndCosts(t *testing.T) {
 			Model:       "model-" + key[len(key)-4:],
 			Source:      "cli",
 			APIKey:      key,
+			Generate:    true,
 			RequestedAt: time.Now().UTC().Add(time.Duration(index-3) * time.Second),
 			Detail:      pluginapi.UsageDetail{InputTokens: int64(index + 1), OutputTokens: 1, TotalTokens: int64(index + 2)},
 		})
@@ -336,7 +349,7 @@ func TestUnknownAPIKeyRefFilterReturnsEmptyResult(t *testing.T) {
 	}
 	defer runtime.shutdown()
 	record, _ := json.Marshal(pluginapi.UsageRecord{
-		Provider: "test", Model: "kept", Source: "cli", APIKey: "known-client-key",
+		Provider: "test", Model: "kept", Source: "cli", APIKey: "known-client-key", Generate: true,
 		RequestedAt: time.Now().UTC(), Detail: pluginapi.UsageDetail{TotalTokens: 4},
 	})
 	if _, err := runtime.handleUsage(record); err != nil {
@@ -385,7 +398,7 @@ func TestDisabledAPIKeyTrackingDropsAllKeyMaterial(t *testing.T) {
 	}}
 	defer runtime.shutdown()
 	plain := "disabled-tracking-test-key"
-	record, _ := json.Marshal(pluginapi.UsageRecord{Model: "m", APIKey: plain, RequestedAt: time.Now().UTC(), Detail: pluginapi.UsageDetail{TotalTokens: 1}})
+	record, _ := json.Marshal(pluginapi.UsageRecord{Model: "m", APIKey: plain, Generate: true, RequestedAt: time.Now().UTC(), Detail: pluginapi.UsageDetail{TotalTokens: 1}})
 	if _, err := runtime.handleUsage(record); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +445,7 @@ func TestEnabledTrackingMarksMissingHostAPIKeyWithoutExposingIdentity(t *testing
 	runtime.apiKeyGeneration, runtime.apiKeyGenerations = st.APIKeyCryptoState()
 	defer runtime.shutdown()
 
-	record, _ := json.Marshal(pluginapi.UsageRecord{Model: "missing-key-model", RequestedAt: time.Now().UTC(), Detail: pluginapi.UsageDetail{TotalTokens: 1}})
+	record, _ := json.Marshal(pluginapi.UsageRecord{Model: "missing-key-model", Generate: true, RequestedAt: time.Now().UTC(), Detail: pluginapi.UsageDetail{TotalTokens: 1}})
 	if _, err := runtime.handleUsage(record); err != nil {
 		t.Fatal(err)
 	}

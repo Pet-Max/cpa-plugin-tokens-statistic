@@ -34,17 +34,27 @@ func (s *Store) queryRequestPageBySource(queryRange Range, offset, limit int, mo
 }
 
 func (s *Store) QueryRequestPageByFilter(queryRange Range, offset, limit int, model string, filter Filter, resultFilter string) (RequestPage, error) {
-	resp := make(chan requestQueryResult, 1)
-	if err := s.send(requestQueryCommand{queryRange: queryRange, offset: offset, limit: limit, model: model, filter: filter, result: resultFilter, resp: resp}); err != nil {
+	return s.QueryRequestPageWithOptions(queryRange, offset, limit, model, filter, resultFilter, QueryOptions{Scope: ScopeGenerate})
+}
+
+func (s *Store) QueryRequestPageWithOptions(queryRange Range, offset, limit int, model string, filter Filter, resultFilter string, opts QueryOptions) (RequestPage, error) {
+	scope := opts.normalizedScope()
+	result, err := requestStore(s, func(resp chan requestQueryResult) any {
+		return requestQueryCommand{queryRange: queryRange, offset: offset, limit: limit, model: model, filter: filter, result: resultFilter, scope: scope, resp: resp}
+	})
+	if err != nil {
 		return RequestPage{}, err
 	}
-	result := <-resp
 	return result.page, result.err
 }
 
-func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model string, filter Filter, resultFilter string, now time.Time) (RequestPage, error) {
+func (a *storeActor) queryRequestsWithScope(queryRange Range, offset, limit int, model string, filter Filter, resultFilter, scope string, now time.Time) (RequestPage, error) {
 	if err := queryRange.validate(); err != nil {
 		return RequestPage{}, errs.WithStatus(400, "%v", err)
+	}
+	scope, err := ParseScope(scope)
+	if err != nil {
+		return RequestPage{}, err
 	}
 	if offset < 0 {
 		return RequestPage{}, errs.WithStatus(400, "offset must not be negative")
@@ -63,13 +73,16 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 	page := RequestPage{
 		GeneratedAt:       now.UTC(),
 		Range:             queryRange.Name,
+		Scope:             scope,
 		PriceBookRevision: a.priceRevision,
+		HighWater:         a.nextRequestSeq,
+		DataGeneration:    a.costGeneration,
 		Offset:            offset,
 		Limit:             limit,
 		Items:             make([]RequestDetail, 0, limit),
 	}
-	unfiltered := model == "" && resultFilter == "" && filter == (Filter{})
-	err := a.db.View(func(tx *bolt.Tx) error {
+	unfiltered := scope == ScopeAll && model == "" && resultFilter == "" && filter == (Filter{})
+	err = a.db.View(func(tx *bolt.Tx) error {
 		requests := tx.Bucket(requestsBucket)
 		if requests == nil {
 			return errors.New("requests bucket is missing")
@@ -87,8 +100,6 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 				break
 			}
 			if unfiltered {
-				// JSON syntax and key lengths are verified on open/restore, so
-				// unfiltered queries only need to decode items within the page.
 				page.Total++
 				if page.Total <= offset || len(page.Items) >= limit {
 					continue
@@ -104,6 +115,9 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 			var item RequestDetail
 			if err := json.Unmarshal(value, &item); err != nil {
 				return fmt.Errorf("decode request detail: %w", err)
+			}
+			if !matchesScope(scope, item.NonGenerate) {
+				continue
 			}
 			item.Dimensions = SanitizeDimensionsSource(item.Dimensions)
 			if model != "" && !ModelFilterMatches(model, item.Model) {
@@ -130,12 +144,27 @@ func (a *storeActor) queryRequests(queryRange Range, offset, limit int, model st
 }
 
 func finalizeRequestDetail(item RequestDetail, resolver modelPriceResolver) RequestDetail {
-	// Stored records do not retain whether TotalTokens was explicit. Use
-	// the conservative unknown-provider path here; known protocol
-	// semantics still correct historical separate-reasoning records.
+	// Price the raw record before applying the shared presentation projection.
+	gen := !item.NonGenerate
+	item.Generate = &gen
+	_, accounting := ResolveBillingLegsForDetail(item)
+	item.Accounting = &accounting
+	item.Speed = resolvedSpeedTier(item.Dimensions, item.Speed, item.ResponseServiceTier)
+	item.BillingServiceTier = ResolveEffectiveServiceTier(item.ServiceTier, item.EffectiveServiceTier, item.ResponseServiceTier, item.UpstreamServiceTier, item.Speed)
+	if item.Accounting != nil && item.Accounting.Status == AccountingStatusClassified {
+		item.CacheHit = item.Accounting.CacheReadTokens > 0
+	}
 	item.TPS = requestTPS(item, false)
 	cost := estimateRequestCostWithResolver(item, resolver)
 	item.EstimatedCost = &cost
+	if item.Accounting != nil {
+		raw := item.Counters.rawTokenTotals()
+		projected := tokensForAccounting(item.Counters, *item.Accounting)
+		if projected != raw {
+			item.RawTokens = &raw
+		}
+		item.Counters = item.Counters.withTokenTotals(projected)
+	}
 	return item
 }
 

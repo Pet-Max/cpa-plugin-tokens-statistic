@@ -59,22 +59,35 @@ type modelsDevModeProvider struct {
 
 type modelsDevModeBody struct {
 	ServiceTier string `json:"service_tier"`
+	Speed       string `json:"speed"`
 }
 
 type modelsDevCost struct {
-	Input         float64             `json:"input"`
-	Output        float64             `json:"output"`
-	CacheRead     float64             `json:"cache_read"`
-	CacheCreation float64             `json:"cache_write"`
-	Tiers         []modelsDevCostTier `json:"tiers"`
+	Input           float64             `json:"input"`
+	Output          float64             `json:"output"`
+	CacheRead       float64             `json:"cache_read"`
+	CacheCreation   float64             `json:"cache_write"`
+	CacheCreation5m float64             `json:"cache_write_5m"`
+	CacheCreation1h float64             `json:"cache_write_1h"`
+	InputAudio      float64             `json:"input_audio"`
+	OutputAudio     float64             `json:"output_audio"`
+	Reasoning       float64             `json:"reasoning"`
+	ImageOutput     float64             `json:"image_output"`
+	Tiers           []modelsDevCostTier `json:"tiers"`
 }
 
 type modelsDevCostTier struct {
-	Input         float64           `json:"input"`
-	Output        float64           `json:"output"`
-	CacheRead     float64           `json:"cache_read"`
-	CacheCreation float64           `json:"cache_write"`
-	Tier          modelsDevTierKind `json:"tier"`
+	Input           float64           `json:"input"`
+	Output          float64           `json:"output"`
+	CacheRead       float64           `json:"cache_read"`
+	CacheCreation   float64           `json:"cache_write"`
+	CacheCreation5m float64           `json:"cache_write_5m"`
+	CacheCreation1h float64           `json:"cache_write_1h"`
+	InputAudio      float64           `json:"input_audio"`
+	OutputAudio     float64           `json:"output_audio"`
+	Reasoning       float64           `json:"reasoning"`
+	ImageOutput     float64           `json:"image_output"`
+	Tier            modelsDevTierKind `json:"tier"`
 }
 
 type modelsDevTierKind struct {
@@ -336,6 +349,12 @@ func modelPriceFromModelsDev(catalogModel modelsDevModel, provider, model string
 		Output:          cost.Output,
 		CacheRead:       cost.CacheRead,
 		CacheCreation:   cost.CacheCreation,
+		CacheCreation5m: cost.CacheCreation5m,
+		CacheCreation1h: cost.CacheCreation1h,
+		InputAudio:      cost.InputAudio,
+		OutputAudio:     cost.OutputAudio,
+		Reasoning:       cost.Reasoning,
+		ImageOutput:     cost.ImageOutput,
 		Source:          store.PriceSourceModelsDev,
 		CatalogProvider: provider,
 		CatalogModel:    model,
@@ -346,11 +365,17 @@ func modelPriceFromModelsDev(catalogModel modelsDevModel, provider, model string
 			continue
 		}
 		price.ContextTiers = append(price.ContextTiers, store.ContextPriceTier{
-			Threshold:     tier.Tier.Size,
-			Input:         tier.Input,
-			Output:        tier.Output,
-			CacheRead:     tier.CacheRead,
-			CacheCreation: tier.CacheCreation,
+			Threshold:       tier.Tier.Size,
+			Input:           tier.Input,
+			Output:          tier.Output,
+			CacheRead:       tier.CacheRead,
+			CacheCreation:   tier.CacheCreation,
+			CacheCreation5m: tier.CacheCreation5m,
+			CacheCreation1h: tier.CacheCreation1h,
+			InputAudio:      tier.InputAudio,
+			OutputAudio:     tier.OutputAudio,
+			Reasoning:       tier.Reasoning,
+			ImageOutput:     tier.ImageOutput,
 		})
 	}
 	if catalogModel.Experimental != nil {
@@ -361,17 +386,26 @@ func modelPriceFromModelsDev(catalogModel modelsDevModel, provider, model string
 		sort.Strings(modeNames)
 		for _, name := range modeNames {
 			mode := catalogModel.Experimental.Modes[name]
-			serviceTier := strings.ToLower(strings.TrimSpace(mode.Provider.Body.ServiceTier))
-			if mode.Cost == nil || serviceTier == "" {
+			if mode.Cost == nil {
 				continue
 			}
-			if price.ServiceTiers == nil {
-				price.ServiceTiers = make(map[string]store.ServiceTierPrice)
+			schedule := serviceTierPriceFromModelsDev(*mode.Cost)
+			if serviceTier := strings.ToLower(strings.TrimSpace(mode.Provider.Body.ServiceTier)); serviceTier != "" {
+				if price.ServiceTiers == nil {
+					price.ServiceTiers = make(map[string]store.ServiceTierPrice)
+				}
+				if _, exists := price.ServiceTiers[serviceTier]; !exists {
+					price.ServiceTiers[serviceTier] = schedule
+				}
 			}
-			if _, exists := price.ServiceTiers[serviceTier]; exists {
-				continue
+			if speed := strings.ToLower(strings.TrimSpace(mode.Provider.Body.Speed)); speed != "" {
+				if price.SpeedTiers == nil {
+					price.SpeedTiers = make(map[string]store.ServiceTierPrice)
+				}
+				if _, exists := price.SpeedTiers[speed]; !exists {
+					price.SpeedTiers[speed] = schedule
+				}
 			}
-			price.ServiceTiers[serviceTier] = serviceTierPriceFromModelsDev(*mode.Cost)
 		}
 	}
 	return price
@@ -380,6 +414,8 @@ func modelPriceFromModelsDev(catalogModel modelsDevModel, provider, model string
 func serviceTierPriceFromModelsDev(cost modelsDevCost) store.ServiceTierPrice {
 	price := store.ServiceTierPrice{
 		Input: cost.Input, Output: cost.Output, CacheRead: cost.CacheRead, CacheCreation: cost.CacheCreation,
+		CacheCreation5m: cost.CacheCreation5m, CacheCreation1h: cost.CacheCreation1h,
+		InputAudio: cost.InputAudio, OutputAudio: cost.OutputAudio, Reasoning: cost.Reasoning, ImageOutput: cost.ImageOutput,
 	}
 	for _, tier := range cost.Tiers {
 		if tier.Tier.Type != "context" || tier.Tier.Size == 0 {
@@ -388,6 +424,8 @@ func serviceTierPriceFromModelsDev(cost modelsDevCost) store.ServiceTierPrice {
 		price.ContextTiers = append(price.ContextTiers, store.ContextPriceTier{
 			Threshold: tier.Tier.Size, Input: tier.Input, Output: tier.Output,
 			CacheRead: tier.CacheRead, CacheCreation: tier.CacheCreation,
+			CacheCreation5m: tier.CacheCreation5m, CacheCreation1h: tier.CacheCreation1h,
+			InputAudio: tier.InputAudio, OutputAudio: tier.OutputAudio, Reasoning: tier.Reasoning, ImageOutput: tier.ImageOutput,
 		})
 	}
 	return price

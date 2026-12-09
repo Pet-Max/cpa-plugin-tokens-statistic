@@ -8,8 +8,8 @@ export async function readDashboardFile(htmlPath) {
   return readFile(htmlPath);
 }
 
-// Fixed rolling health windows for the dashboard health panel; anchored at
-// "now" like the real endpoint so partial flags stay truthful.
+// UTC-only health fixture for presentation tests. Local calendar boundaries
+// and DST transitions are covered by the backend timezone contract tests.
 export function healthFixtures({ model = 'browser-test-model' } = {}) {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const build = (width, count, degradedIndex) => Array.from({ length: count }, (_, i) => {
@@ -246,6 +246,11 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
       sendJSON(fx.statsGroups);
       return;
     }
+    if (url.pathname === `${managementBase}/export`) {
+      if (fx.exportSnapshot === 'no-response') return;
+      sendJSON(fx.exportSnapshot || { requests: fx.requests.items || [], groups: fx.statsGroups.items || [], price_book_revision: liveBook.revision || 0 });
+      return;
+    }
     if (url.pathname === `${managementBase}/requests`) {
       if (fx.requests === 'no-response') return;
       sendJSON(fx.requests);
@@ -259,6 +264,11 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
     if (url.pathname === `${managementBase}/prices` && request.method === 'PUT') {
       readBody().then((posted) => {
         if (capture) capture.putPrices.push(posted);
+        if (posted.expected_revision !== undefined && Number(posted.expected_revision) !== Number(liveBook.revision || 0)) {
+          response.writeHead(409, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ error: `model prices changed before save (expected revision ${posted.expected_revision}, current ${liveBook.revision || 0})` }));
+          return;
+        }
         liveBook = { prices: posted.prices ?? {}, revision: Number(liveBook.revision || 0) + 1, sync_settings: liveBook.sync_settings, last_sync: liveBook.last_sync };
         sendJSON(liveBook);
       });

@@ -202,12 +202,17 @@ func hostRuntimeAuthLookup(authIndex string) (plugin.AuthRuntimeMetadata, error)
 	}
 	var response C.cliproxy_buffer
 	if result := C.cliproxy_host_call_bridge(host, method, requestPtr, C.size_t(len(request)), &response); result != 0 {
+		if response.ptr != nil {
+			C.cliproxy_host_free_bridge(host, response.ptr, response.len)
+		}
 		return plugin.AuthRuntimeMetadata{}, fmt.Errorf("host runtime auth call failed: %d", int(result))
+	}
+	if response.ptr != nil {
+		defer C.cliproxy_host_free_bridge(host, response.ptr, response.len)
 	}
 	if response.ptr == nil || response.len == 0 || uint64(response.len) > uint64(1<<31-1) {
 		return plugin.AuthRuntimeMetadata{}, fmt.Errorf("host runtime auth response is invalid")
 	}
-	defer C.cliproxy_host_free_bridge(host, response.ptr, response.len)
 
 	var envelope plugin.RPCEnvelope
 	if err := json.Unmarshal(C.GoBytes(response.ptr, C.int(response.len)), &envelope); err != nil {

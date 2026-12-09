@@ -103,6 +103,7 @@ func TestRestoreResponsePublishesActiveGenerationBeforeNextUsage(t *testing.T) {
 	raw, _ := json.Marshal(pluginapi.UsageRecord{
 		Model:       "after-restore",
 		APIKey:      plainKey,
+		Generate:    true,
 		RequestedAt: time.Now().UTC(),
 		Detail:      pluginapi.UsageDetail{TotalTokens: 2},
 	})
@@ -171,6 +172,7 @@ func TestResetResponsePublishesRecreatedGenerationBeforeNextUsage(t *testing.T) 
 	raw, _ := json.Marshal(pluginapi.UsageRecord{
 		Model:       "after-reset",
 		APIKey:      plainKey,
+		Generate:    true,
 		RequestedAt: time.Now().UTC(),
 		Detail:      pluginapi.UsageDetail{TotalTokens: 3},
 	})
@@ -218,6 +220,7 @@ func TestConcurrentUsageKeepsInFlightCryptoGeneration(t *testing.T) {
 	raw, err := json.Marshal(pluginapi.UsageRecord{
 		Model:       "concurrent-model",
 		APIKey:      plainKey,
+		Generate:    true,
 		RequestedAt: time.Now().UTC(),
 		Detail:      pluginapi.UsageDetail{TotalTokens: 1},
 	})

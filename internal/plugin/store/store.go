@@ -14,6 +14,8 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+var ErrStoreClosed = errors.New("store is closed")
+
 type Store struct {
 	db               *bolt.DB
 	lease            *storeLease
@@ -21,6 +23,8 @@ type Store struct {
 	done             chan struct{}
 	closeOnce        sync.Once
 	stateMu          sync.RWMutex
+	terminalMu       sync.Mutex
+	terminalCause    error
 	costMu           sync.Mutex
 	costCache        map[costCacheKey]CostResponse
 	costOrder        []costCacheKey
@@ -31,6 +35,48 @@ type Store struct {
 	cryptoMu         sync.RWMutex
 	activeGeneration uint64
 	generations      map[uint64]apikey.APIKeyCryptoGeneration
+}
+
+func (s *Store) IsClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.stateMu.RLock()
+	closed := s.closed
+	s.stateMu.RUnlock()
+	if closed {
+		return true
+	}
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Store) terminalFailure() error {
+	if s == nil {
+		return ErrStoreClosed
+	}
+	s.terminalMu.Lock()
+	err := s.terminalCause
+	s.terminalMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return ErrStoreClosed
+}
+
+func (s *Store) setTerminalFailure(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.terminalMu.Lock()
+	if s.terminalCause == nil {
+		s.terminalCause = err
+	}
+	s.terminalMu.Unlock()
 }
 
 type storeActor struct {
@@ -78,7 +124,8 @@ func OpenWithCrypto(config config.Config, crypto apikey.CryptoContext) (*Store, 
 	if err := os.MkdirAll(filepath.Dir(config.DataPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
-	if err := recoverInterruptedRestore(config.DataPath); err != nil {
+	pendingRollbackCleanup, err := recoverInterruptedRestore(config.DataPath)
+	if err != nil {
 		return nil, err
 	}
 	db, lease, err := openStoreDatabase(config.DataPath)
@@ -101,6 +148,9 @@ func OpenWithCrypto(config config.Config, crypto apikey.CryptoContext) (*Store, 
 		lease.release()
 		return nil, err
 	}
+	if pendingRollbackCleanup {
+		_ = os.Remove(config.DataPath + ".rollback")
+	}
 
 	store := &Store{
 		db:               db,
@@ -118,11 +168,12 @@ func OpenWithCrypto(config config.Config, crypto apikey.CryptoContext) (*Store, 
 }
 
 func (s *Store) Reset() error {
-	resp := make(chan resetResult, 1)
-	if err := s.send(resetCommand{resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan resetResult) any {
+		return resetCommand{resp: resp}
+	})
+	if err != nil {
 		return err
 	}
-	result := <-resp
 	if result.err != nil {
 		return result.err
 	}
@@ -142,11 +193,12 @@ func (s *Store) Reconfigure(config config.Config) error {
 }
 
 func (s *Store) ReconfigureWithCrypto(config config.Config, crypto apikey.CryptoContext) error {
-	resp := make(chan configResult, 1)
-	if err := s.send(configCommand{config: config, crypto: crypto, resp: resp}); err != nil {
+	result, err := requestStore(s, func(resp chan configResult) any {
+		return configCommand{config: config, crypto: crypto, resp: resp}
+	})
+	if err != nil {
 		return err
 	}
-	result := <-resp
 	if result.err != nil {
 		return result.err
 	}
@@ -166,14 +218,19 @@ func (s *Store) Close() error {
 			return
 		}
 		s.closed = true
-		s.commands <- closeCommand{resp: resp}
 		s.stateMu.Unlock()
-		// The actor answers the close command on every live path, but a
-		// post-panic exit leaves the buffered command unanswered forever —
-		// stop waiting once done shows the loop is gone.
+
+		// Send closeCommand after releasing stateMu so full command queues or
+		// concurrent dispatches never deadlock Close(), and bail out if the
+		// actor exits before answering.
 		select {
-		case err := <-resp:
-			s.closeErr = err
+		case s.commands <- closeCommand{resp: resp}:
+			select {
+			case err := <-resp:
+				s.closeErr = err
+			case <-s.done:
+				s.closeErr = nil
+			}
 		case <-s.done:
 			s.closeErr = nil
 		}
@@ -258,6 +315,9 @@ func (a *storeActor) initialize() error {
 		if err := migrateAPIKeyCryptoSchema(meta, hours, requests, version, now); err != nil {
 			return err
 		}
+		if err := migrateCanonicalV10(hours, requests, version); err != nil {
+			return err
+		}
 		loadedGenerations, loadErr := loadAPIKeyGenerations(meta)
 		if loadErr != nil {
 			return loadErr
@@ -333,8 +393,8 @@ func (a *storeActor) applyLoadedState(state loadedActorState) {
 // validated against that pre-activation generation map instead of the newly
 // persisted map. Requests are decoded into requestAPIKeyFields to validate JSON
 // syntax and API key metadata without unmarshaling full payloads on startup;
-// full RequestDetail validation is performed during backup restore and when
-// reading individual request pages.
+// full details are also decoded when a legacy mixed bucket needs its display
+// projection reconstructed, during backup restore, and when reading request pages.
 //
 // When an API key label has no remaining data in hours or requests, it is
 // pruned from meta only if its reference appears in prunedRefs (a writable
@@ -490,6 +550,9 @@ func loadActorStateFromTx(tx *bolt.Tx, crypto apikey.CryptoContext, allowedGener
 		return loadedActorState{}, err
 	}
 	prunedLabels := false
+	if err := backfillDisplayTokens(tx, state.data); err != nil {
+		return loadedActorState{}, fmt.Errorf("restore display token totals: %w", err)
+	}
 	for ref := range state.apiKeyLabels {
 		if _, retained := retainedHashes[ref]; retained {
 			continue

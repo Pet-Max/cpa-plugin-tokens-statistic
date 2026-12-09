@@ -20,10 +20,14 @@ dist/
 *.db.bak
 *.db.rollback
 *.db.handover
+*.db.handover.tmp.*
 *.db-wal
 *.db-shm
 *.db-journal
 *.bolt
+*.bolt.handover
+*.bolt.handover.tmp.*
+*.bolt.rollback
 /data/
 
 # Go tooling
