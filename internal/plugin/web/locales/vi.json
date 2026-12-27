@@ -379,7 +379,7 @@
   "scopeFilter.label": "Phạm vi yêu cầu",
   "scopeFilter.generate": "Lượt tạo sinh",
   "scopeFilter.nonGenerate": "Lượt phụ trợ",
-  "scopeFilter.all": "Tất cả yêu cầu",
+  "scopeFilter.all": "Tất cả lượt gọi",
   "pricing.partialCoverage": "Tính phí một phần ({missing})",
   "pricing.groupCostBreakdown": "Đầu vào {input} · Đầu ra {output} · Đọc cache {cacheRead} · Tạo cache {cacheCreation}",
   "pricing.reportedCostNote": "Upstream báo {value}",

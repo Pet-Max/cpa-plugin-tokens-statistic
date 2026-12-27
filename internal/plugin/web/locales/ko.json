@@ -379,7 +379,7 @@
   "scopeFilter.label": "요청 범위",
   "scopeFilter.generate": "생성 호출",
   "scopeFilter.nonGenerate": "보조 호출",
-  "scopeFilter.all": "전체 요청",
+  "scopeFilter.all": "전체 호출",
   "pricing.partialCoverage": "부분 과금 ({missing})",
   "pricing.groupCostBreakdown": "입력 {input} · 출력 {output} · 캐시 읽기 {cacheRead} · 캐시 생성 {cacheCreation}",
   "pricing.reportedCostNote": "업스트림 보고 {value}",

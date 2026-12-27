@@ -379,7 +379,7 @@
   "scopeFilter.label": "Request scope",
   "scopeFilter.generate": "Generate calls",
   "scopeFilter.nonGenerate": "Auxiliary calls",
-  "scopeFilter.all": "All requests",
+  "scopeFilter.all": "All calls",
   "pricing.partialCoverage": "Partial coverage ({missing})",
   "pricing.groupCostBreakdown": "Input {input} · Output {output} · Cache Read {cacheRead} · Cache Creation {cacheCreation}",
   "pricing.reportedCostNote": "Upstream reported {value}",

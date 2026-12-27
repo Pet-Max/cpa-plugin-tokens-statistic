@@ -379,7 +379,7 @@
   "scopeFilter.label": "Область запросов",
   "scopeFilter.generate": "Вызовы генерации",
   "scopeFilter.nonGenerate": "Вспомогательные вызовы",
-  "scopeFilter.all": "Все запросы",
+  "scopeFilter.all": "Все вызовы",
   "pricing.partialCoverage": "Частичный расчёт ({missing})",
   "pricing.groupCostBreakdown": "Вход {input} · Выход {output} · Чтение кэша {cacheRead} · Создание кэша {cacheCreation}",
   "pricing.reportedCostNote": "По данным апстрима {value}",

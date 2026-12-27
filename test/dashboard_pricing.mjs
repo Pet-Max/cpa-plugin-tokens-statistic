@@ -234,35 +234,92 @@ try {
   if ((await page.locator('#pricingTabList').isVisible()) || !(await page.locator('#pricingTabSync').isVisible())) {
     throw new Error('clicking Sync settings tab must reveal sync panel and hide price list');
   }
-  // Desktop #pricingTabSync must reserve >= 3px horizontal clearance inside its scroll box for the 3px focus ring while keeping inputs aligned with .pricing-tabs and avoiding horizontal overflow.
+  // Desktop #pricingTabSync must reserve generous horizontal clearance (left >= 8px, right >= 12px)
+  // inside its scroll box for the 3px focus ring and scrollbar breathing room while keeping inputs
+  // aligned with .pricing-tabs and avoiding horizontal overflow.
   const syncFocusClearance = await page.evaluate(() => {
     const body = document.querySelector('#pricingDialog .dialog-body');
     const tab = document.getElementById('pricingTabSync');
+    const tabSt = getComputedStyle(tab);
     const tabsRect = document.querySelector('#pricingDialog .pricing-tabs').getBoundingClientRect();
+    const toolbarRect = document.querySelector('#pricingDialog .pricing-toolbar').getBoundingClientRect();
     const tabRect = tab.getBoundingClientRect();
     const fields = ['cliModelsKeyInput', 'providerPriority', 'ignoredSuffixes', 'syncMappings'].map((id) => {
       const r = document.getElementById(id).getBoundingClientRect();
       return {
         id,
         left: r.left,
+        right: r.right,
         distL: r.left - tabRect.left,
         distR: tabRect.left + tab.clientWidth - r.right,
       };
     });
     return {
       tabsLeft: tabsRect.left,
+      toolbarRight: toolbarRect.right,
       tabOverflowX: tab.scrollWidth - tab.clientWidth,
       bodyOverflowX: body.scrollWidth - body.clientWidth,
+      scrollbarGutter: tabSt.scrollbarGutter,
+      scrollPaddingTop: tabSt.scrollPaddingTop,
       fields,
     };
   });
   if (
     syncFocusClearance.tabOverflowX > 0 ||
     syncFocusClearance.bodyOverflowX > 0 ||
-    syncFocusClearance.fields.some((f) => f.distL < 3 || f.distR < 3) ||
-    syncFocusClearance.fields.filter((f) => f.id !== 'ignoredSuffixes').some((f) => Math.abs(f.left - syncFocusClearance.tabsLeft) > 0.5)
+    syncFocusClearance.scrollbarGutter !== 'stable' ||
+    syncFocusClearance.scrollPaddingTop !== '10px' ||
+    syncFocusClearance.fields.some((f) => f.distL < 7.5 || f.distR < 11.5) ||
+    syncFocusClearance.fields.filter((f) => f.id !== 'ignoredSuffixes').some((f) => Math.abs(f.left - syncFocusClearance.tabsLeft) > 0.5) ||
+    Math.abs(syncFocusClearance.fields.find((f) => f.id === 'syncMappings').right - syncFocusClearance.toolbarRight) > 0.5
   ) {
-    throw new Error(`desktop #pricingTabSync must keep >= 3px focus-ring clearance without shifting alignment or overflowing horizontally: ${JSON.stringify(syncFocusClearance)}`);
+    throw new Error(`desktop #pricingTabSync must keep >= 8px/12px focus-ring clearance without shifting alignment or overflowing horizontally: ${JSON.stringify(syncFocusClearance)}`);
+  }
+  // Focus-ring contracts: inset focus rings on compact controls (pricing tabs, model table cells),
+  // outward non-overlapping focus ring on table header sort buttons, no unreachable option rule,
+  // and single-layer focus ring on .page-size-input / #authKeyInput.
+  await page.keyboard.press('Tab');
+  const focusRingStyles = await page.evaluate(() => {
+    const tabBtn = document.getElementById('pricingTabListBtn');
+    tabBtn.focus({ preventScroll: true });
+    const tabStyle = getComputedStyle(tabBtn);
+    const activeTabBtn = document.getElementById('pricingTabSyncBtn');
+    activeTabBtn.focus({ preventScroll: true });
+    const activeTabStyle = getComputedStyle(activeTabBtn);
+    const rules = Array.from(document.styleSheets).flatMap((sheet) => {
+      try {
+        return Array.from(sheet.cssRules).map((rule) => rule.cssText);
+      } catch (_e) {
+        return [];
+      }
+    });
+    const hasModelCellInset = rules.some((css) => css.includes('td.model-cell:focus-visible') && css.includes('inset'));
+    const hasSortOutward = rules.some((css) => css.includes('.request-sort-button:focus-visible') && css.includes('box-shadow:') && !css.includes('inset'));
+    const hasDeadOptionRule = rules.some((css) => css.includes('.enhanced-select-option:focus-visible'));
+    const hasPageSizeSingle = rules.some((css) => css.includes('.page-size-input:focus') && css.includes('outline: none') && css.includes('box-shadow:'));
+    const hasAuthSingle = rules.some((css) => css.includes('.auth-field input:focus') && css.includes('outline: none') && css.includes('box-shadow:'));
+    return {
+      tabInset: tabStyle.boxShadow.includes('inset') && tabStyle.outlineStyle === 'none',
+      activeTabInset: activeTabStyle.boxShadow.includes('inset') && activeTabStyle.outlineStyle === 'none',
+      hasModelCellInset,
+      hasSortOutward,
+      hasDeadOptionRule,
+      hasPageSizeSingle,
+      hasAuthSingle,
+      hasAuthInput: Boolean(document.getElementById('authKeyInput')),
+    };
+  });
+  if (
+    !focusRingStyles.tabInset ||
+    !focusRingStyles.activeTabInset ||
+    !focusRingStyles.hasModelCellInset ||
+    !focusRingStyles.hasSortOutward ||
+    focusRingStyles.hasDeadOptionRule ||
+    !focusRingStyles.hasPageSizeSingle ||
+    !focusRingStyles.hasAuthSingle ||
+    !focusRingStyles.hasAuthInput
+  ) {
+    throw new Error(`focus-ring contract failed: ${JSON.stringify(focusRingStyles)}`);
   }
   await page.locator('#pricingTabListBtn').click();
   if (!(await page.locator('#pricingTabList').isVisible()) || (await page.locator('#pricingTabSync').isVisible())) {
@@ -1417,6 +1474,44 @@ try {
   }
   await page.locator('#cancelPricing').click();
   await page.waitForFunction(() => !document.getElementById('pricingDialog').open);
+
+  // Verify live computed focus styles outside the modal: single-layer ring on #requestPageSize
+  // and non-inset outward focus ring on header sort buttons.
+  await page.locator('#requestPageSize').click();
+  await page.waitForTimeout(260);
+  const liveFocusStyles = await page.evaluate(() => {
+    const pageSize = document.getElementById('requestPageSize');
+    const psSt = getComputedStyle(pageSize);
+    return {
+      activeId: document.activeElement?.id,
+      pageSizeOutline: psSt.outlineStyle,
+      pageSizeShadow: psSt.boxShadow,
+    };
+  });
+  await page.locator('#requestHeaders .request-sort-button').first().focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Shift+Tab');
+  await page.waitForTimeout(260);
+  const liveSortFocus = await page.evaluate(() => {
+    const sortBtn = document.querySelector('#requestHeaders .request-sort-button');
+    const st = getComputedStyle(sortBtn);
+    return {
+      matchesFocusVisible: sortBtn.matches(':focus-visible'),
+      outlineStyle: st.outlineStyle,
+      boxShadow: st.boxShadow,
+    };
+  });
+  if (
+    liveFocusStyles.activeId !== 'requestPageSize' ||
+    liveFocusStyles.pageSizeOutline !== 'none' ||
+    liveFocusStyles.pageSizeShadow === 'none' ||
+    !liveSortFocus.matchesFocusVisible ||
+    liveSortFocus.outlineStyle !== 'none' ||
+    liveSortFocus.boxShadow === 'none' ||
+    liveSortFocus.boxShadow.includes('inset')
+  ) {
+    throw new Error(`live focus-ring verification failed: ${JSON.stringify({ liveFocusStyles, liveSortFocus })}`);
+  }
 
   // Malformed timestamp strings must render fallback placeholder without throwing RangeError from Intl.DateTimeFormat.
   await page.route('**/stats/initial**', async (route) => {

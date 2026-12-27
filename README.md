@@ -23,30 +23,19 @@
   </a>
 </p>
 
-Tokens Statistic 是一个 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 用量统计插件。安装后会在管理中心新增「Tokens Statistic」页面，记录每次调用的模型、Token 消耗与耗时，追踪成败状态与缓存命中，并以服务健康、趋势图和多维明细表呈现，支持任意时间范围查询。所有数据仅存于本地数据库，不上传第三方。
+Tokens Statistic 是一个 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 用量统计插件。安装后会在管理中心新增 **Tokens Statistic** 页面，通过指标卡片、服务健康、趋势图与多维明细表，统计总调用、成功率、缓存命中率、各类 Token 消耗及首字与总延迟，支持任意时间范围与多 API Key 筛选分组。同时内置模型定价与费用估算、CSV / PNG 导出、`.db` 备份恢复及 7 种语言，所有数据仅存于本地数据库，不上传第三方。
 
 <p align="center"><img src="images/desktop/cn/dashboard-cards.png" width="720" alt="指标卡片"></p>
 <p align="center">📸 <a href="preview.md">查看完整界面预览</a> · 指标卡片 · 服务健康 · Tokens 分析 · 请求明细 · 模型明细 · 模型价格与同步</p>
 
-## 主要功能
-
-- **全面指标采集**：记录输入 / 输出 / 思考与缓存读写 Token，同时统计首字耗时 TTFT、总延迟与 TPS，以及成败状态、缓存命中率与预估花费
-- **多维分组与明细表**：提供请求明细与模型明细视图，支持按模型、上游模型与 API Key 等 10 个维度自由组合分组，隐藏分组列即自动合并行
-- **服务健康与趋势分析**：内置指标卡片、服务健康面板与 Tokens 分析趋势图，追踪最近 24 次调用及近 24 小时、24 天成功率滚动窗口，支持分钟至月聚合、滚轮缩放平移与单模型下钻
-- **灵活时间范围**：支持今天、最近 5 小时 / 7 天 / 30 天、当月及精确到秒的自定义区间
-- **模型价格与费用估算**：支持手动定价与长上下文阶梯计价，可从 `models.dev` 同步参考价并配置提供商优先级、后缀忽略与模型映射，支持 USD / CNY 汇率切换
-- **筛选与偏好持久化**：支持多 API Key 并集筛选、来源与模型级联收窄及自定义备注。时间范围、显隐设置与分页、Token 单位等偏好均保存在本地数据库
-- **报表导出与全量备份**：支持按当前筛选导出请求与模型明细 CSV，或生成汇总统计图片 PNG，同时支持 `.db` 完整备份与覆盖恢复
-- **多语言与跨平台**：内置简体中文、繁体中文、英文、俄文、韩文、越南文与土耳其文 7 种语言，自动跟随管理中心或系统主题与语言。提供 Linux、macOS 与 Windows 平台 `amd64` / `arm64` 单文件动态库
-
 ## 部署
 
-**推荐方式**：在 CPA 插件商店内一键安装。
+**推荐方式**：在 CPA 插件商店内一键安装
 
 **手动安装**：
 
-1. 从 [Releases](https://github.com/Pet-Max/cpa-plugin-tokens-statistic/releases) 下载对应平台的 zip 并解压出动态库。
-2. 将动态库放入 CLIProxyAPI 目录下的 `plugins/<系统>/<架构>/`。
+1. 从 [Releases](https://github.com/Pet-Max/cpa-plugin-tokens-statistic/releases) 下载对应平台的 zip 并解压出动态库
+2. 将动态库放入 CLIProxyAPI 目录下的 `plugins/<系统>/<架构>/`
 3. 在 CLIProxyAPI 的 `config.yaml` 中启用插件。`enabled` 为必填项，宿主默认不加载未显式启用的插件：
 
 ```yaml

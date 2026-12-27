@@ -379,7 +379,7 @@
   "scopeFilter.label": "İstek kapsamı",
   "scopeFilter.generate": "Üretim çağrıları",
   "scopeFilter.nonGenerate": "Yardımcı çağrılar",
-  "scopeFilter.all": "Tüm istekler",
+  "scopeFilter.all": "Tüm çağrılar",
   "pricing.partialCoverage": "Kısmi fiyatlandırma ({missing})",
   "pricing.groupCostBreakdown": "Girdi {input} · Çıktı {output} · Önbellek okuma {cacheRead} · Önbellek oluşturma {cacheCreation}",
   "pricing.reportedCostNote": "Üst akış bildirimi {value}",

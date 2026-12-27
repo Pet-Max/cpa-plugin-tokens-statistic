@@ -379,7 +379,7 @@
   "scopeFilter.label": "统计范围",
   "scopeFilter.generate": "生成调用",
   "scopeFilter.nonGenerate": "非生成调用",
-  "scopeFilter.all": "全部请求",
+  "scopeFilter.all": "全部调用",
   "pricing.partialCoverage": "部分计费（{missing}）",
   "pricing.groupCostBreakdown": "输入 {input} · 输出 {output} · 缓存读取 {cacheRead} · 缓存创建 {cacheCreation}",
   "pricing.reportedCostNote": "上游上报 {value}",

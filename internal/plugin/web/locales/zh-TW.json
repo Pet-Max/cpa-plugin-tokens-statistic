@@ -379,7 +379,7 @@
   "scopeFilter.label": "統計範圍",
   "scopeFilter.generate": "生成呼叫",
   "scopeFilter.nonGenerate": "非生成呼叫",
-  "scopeFilter.all": "全部請求",
+  "scopeFilter.all": "全部呼叫",
   "pricing.partialCoverage": "部分計費（{missing}）",
   "pricing.groupCostBreakdown": "輸入 {input} · 輸出 {output} · 快取讀取 {cacheRead} · 快取建立 {cacheCreation}",
   "pricing.reportedCostNote": "上游回報 {value}",

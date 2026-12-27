@@ -190,9 +190,9 @@ try {
   await page.locator('#exportButton').click();
   await page.waitForFunction(() => document.getElementById('exportMenu').hidden);
 
-  // Small phone (320x568) and short desktop (1280x420): export menu must stay inside viewport without overlapping trigger.
-  for (const vp of [{ width: 320, height: 568 }, { width: 1280, height: 420 }]) {
-    await page.setViewportSize(vp);
+  // Small phones (360x640, 320x568) and short desktop (1280x420): export menu must stay inside viewport without overlapping trigger, and narrow phones must prefer downward opening when comfortable space exists below.
+  for (const vp of [{ width: 360, height: 640, expectBelow: true }, { width: 320, height: 568, expectBelow: true }, { width: 1280, height: 420, expectBelow: false }]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.locator('#exportButton').click();
     await page.locator('#exportMenu').waitFor({ state: 'visible' });
@@ -202,10 +202,12 @@ try {
       const rect = menu.getBoundingClientRect();
       const overlapsBtn = !(rect.bottom <= btn.top || rect.top >= btn.bottom || rect.right <= btn.left || rect.left >= btn.right);
       return {
+        placement: menu.dataset.placement,
         top: rect.top,
         bottom: rect.bottom,
         left: rect.left,
         right: rect.right,
+        btnBottom: btn.bottom,
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,
         overlapsBtn,
@@ -213,6 +215,9 @@ try {
     });
     if (bounds.top < 8 || bounds.bottom > bounds.innerHeight || bounds.left < 8 || bounds.right > bounds.innerWidth - 8 || bounds.overlapsBtn) {
       throw new Error(`export menu placement/overlap check failed at ${vp.width}x${vp.height}: ${JSON.stringify(bounds)}`);
+    }
+    if (vp.expectBelow && (bounds.placement !== 'bottom' || bounds.top < bounds.btnBottom)) {
+      throw new Error(`mobile export menu must prefer opening downward at ${vp.width}x${vp.height}: ${JSON.stringify(bounds)}`);
     }
     await page.locator('#exportButton').click();
     await page.waitForFunction(() => document.getElementById('exportMenu').hidden);

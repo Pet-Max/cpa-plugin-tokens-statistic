@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { chromium } from 'playwright-core';
 import { readDashboardFile, startDashboardServer, authenticate, defaultFixtures, loadLocaleCatalogs } from './helpers.mjs';
 
@@ -398,6 +399,224 @@ try {
     await mFrame.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0 && document.getElementById('pricingDialog').open);
     await mFrame.locator('#cancelPricing').tap();
     await mFrame.waitForFunction(() => !document.getElementById('pricingDialog').open);
+
+    // Embedded mobile export menu with host floating header capsules:
+    // - On a typical compact mobile viewport (390x630), prefer opening downward below the trigger.
+    // - On an ultra-short viewport (390x480) where space below forces upward fallback, stay clear below the host capsules.
+    await mobilePage.evaluate(() => {
+      const header = document.createElement('header');
+      header.id = 'test-mobile-host-header';
+      header.className = 'main-header';
+      header.style.cssText = 'position:fixed;top:0;left:0;right:0;height:74px;z-index:100;pointer-events:none';
+      const rightCap = document.createElement('div');
+      rightCap.className = 'header-actions';
+      rightCap.style.cssText = 'position:absolute;top:12px;right:12px;width:168px;height:46px';
+      header.appendChild(rightCap);
+      document.body.appendChild(header);
+      const dash = document.getElementById('dash');
+      dash.style.height = '100dvh';
+    });
+    try {
+      for (const tc of [{ height: 630, expectPlacement: 'bottom' }, { height: 480, expectPlacement: 'top' }]) {
+        await mobilePage.setViewportSize({ width: 390, height: tc.height });
+        await mFrame.evaluate(() => window.scrollTo(0, 0));
+        await mFrame.locator('#exportButton').tap();
+        await mFrame.locator('#exportMenu').waitFor({ state: 'visible' });
+        const exportCheck = await mobilePage.evaluate(() => {
+          const capBottom = document.querySelector('#test-mobile-host-header .header-actions').getBoundingClientRect().bottom;
+          const dash = document.getElementById('dash');
+          const frameTop = dash.getBoundingClientRect().top;
+          const menu = dash.contentDocument.getElementById('exportMenu');
+          const btn = dash.contentDocument.getElementById('exportButton');
+          const mr = menu.getBoundingClientRect();
+          const br = btn.getBoundingClientRect();
+          return {
+            placement: menu.dataset.placement,
+            capBottom,
+            screenMenuTop: frameTop + mr.top,
+            menuTop: mr.top,
+            menuBottom: mr.bottom,
+            btnTop: br.top,
+            btnBottom: br.bottom,
+          };
+        });
+        if (exportCheck.placement !== tc.expectPlacement || exportCheck.screenMenuTop < exportCheck.capBottom + 8) {
+          throw new Error(`embedded mobile export menu placement/capsule check failed at 390x${tc.height}: ${JSON.stringify(exportCheck)}`);
+        }
+        await mFrame.locator('#exportButton').tap();
+        await mFrame.waitForFunction(() => document.getElementById('exportMenu').hidden);
+      }
+
+      // Wait for dropdown/popover entrance transition to settle so bounding rects reflect steady-state layout.
+      const waitSettled = (selector) =>
+        mFrame.waitForFunction((sel) => {
+          const el = document.querySelector(sel);
+          if (!el || el.hidden) return false;
+          const t = getComputedStyle(el).transform;
+          return t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)';
+        }, selector);
+
+      // Embedded 390x520 scrolled near top/bottom: dateRangePopover must not overflow bottom when pushed
+      // down by topSafe, and enhanced-select / columns menu / info-tip must stay clear below host capsules.
+      await mobilePage.setViewportSize({ width: 390, height: 520 });
+      await mFrame.evaluate(() => {
+        const rb = document.getElementById('rangeButton');
+        window.scrollTo(0, Math.max(0, rb.getBoundingClientRect().top + window.scrollY - 5));
+      });
+      await mFrame.locator('#rangeButton').tap();
+      await mFrame.locator('#dateRangePopover.is-open').waitFor({ state: 'visible' });
+      await waitSettled('#dateRangePopover');
+      const datePopoverCheck = await mobilePage.evaluate(() => {
+        const capBottom = document.querySelector('#test-mobile-host-header .header-actions').getBoundingClientRect().bottom;
+        const dash = document.getElementById('dash');
+        const frameTop = dash.getBoundingClientRect().top;
+        const pop = dash.contentDocument.getElementById('dateRangePopover');
+        const pr = pop.getBoundingClientRect();
+        return { capBottom, screenPopTop: frameTop + pr.top, popBottom: pr.bottom, innerH: dash.contentWindow.innerHeight };
+      });
+      if (datePopoverCheck.screenPopTop < datePopoverCheck.capBottom + 8 || datePopoverCheck.popBottom > datePopoverCheck.innerH - 10) {
+        throw new Error(`embedded mobile dateRangePopover capsule/bottom overflow check failed: ${JSON.stringify(datePopoverCheck)}`);
+      }
+      await mFrame.locator('#cancelDateRange').tap();
+      await mFrame.waitForFunction(() => document.getElementById('dateRangePopover').hidden);
+
+      await mFrame.evaluate(() => {
+        const btn = document.getElementById('sourceFilter').nextElementSibling;
+        window.scrollTo(0, Math.max(0, btn.getBoundingClientRect().top + window.scrollY - 10));
+      });
+      await mFrame.locator('#sourceFilter + button').tap();
+      await mFrame.locator('.enhanced-select-menu.is-open').waitFor({ state: 'visible' });
+      await waitSettled('.enhanced-select-menu.is-open');
+      const selectCapsuleCheck = await mobilePage.evaluate(() => {
+        const capBottom = document.querySelector('#test-mobile-host-header .header-actions').getBoundingClientRect().bottom;
+        const dash = document.getElementById('dash');
+        const frameTop = dash.getBoundingClientRect().top;
+        const menu = dash.contentDocument.querySelector('.enhanced-select-menu:not([hidden])');
+        const mr = menu.getBoundingClientRect();
+        return { capBottom, screenMenuTop: frameTop + mr.top, menuBottom: mr.bottom, innerH: dash.contentWindow.innerHeight };
+      });
+      if (selectCapsuleCheck.screenMenuTop < selectCapsuleCheck.capBottom + 8 || selectCapsuleCheck.menuBottom > selectCapsuleCheck.innerH - 8) {
+        throw new Error(`embedded mobile enhanced-select capsule check failed: ${JSON.stringify(selectCapsuleCheck)}`);
+      }
+      await mobilePage.keyboard.press('Escape');
+      await mFrame.waitForFunction(() => !document.querySelector('.enhanced-select-menu:not([hidden])'));
+
+      await mFrame.evaluate(() => {
+        const btn = document.getElementById('requestColumnsButton');
+        window.scrollTo(0, Math.max(0, btn.getBoundingClientRect().top + window.scrollY - 380));
+      });
+      await mFrame.locator('#requestColumnsButton').tap();
+      await mFrame.locator('#requestColumnsMenu.is-open').waitFor({ state: 'visible' });
+      await waitSettled('#requestColumnsMenu');
+      const colsCapsuleCheck = await mobilePage.evaluate(() => {
+        const capBottom = document.querySelector('#test-mobile-host-header .header-actions').getBoundingClientRect().bottom;
+        const dash = document.getElementById('dash');
+        const frameTop = dash.getBoundingClientRect().top;
+        const menu = dash.contentDocument.getElementById('requestColumnsMenu');
+        const btn = dash.contentDocument.getElementById('requestColumnsButton');
+        const mr = menu.getBoundingClientRect();
+        const br = btn.getBoundingClientRect();
+        return { capBottom, screenMenuTop: frameTop + mr.top, menuBottom: mr.bottom, btnTop: br.top, innerH: dash.contentWindow.innerHeight };
+      });
+      if (colsCapsuleCheck.screenMenuTop < colsCapsuleCheck.capBottom + 8 || colsCapsuleCheck.menuBottom > colsCapsuleCheck.btnTop || colsCapsuleCheck.menuBottom > colsCapsuleCheck.innerH - 10) {
+        throw new Error(`embedded mobile columns menu capsule/trigger overlap check failed: ${JSON.stringify(colsCapsuleCheck)}`);
+      }
+      await mFrame.locator('#requestColumnsButton').tap();
+      await mFrame.waitForFunction(() => document.getElementById('requestColumnsMenu').hidden);
+
+      await mFrame.evaluate(() => {
+        const tip = document.getElementById('healthInfoTip');
+        window.scrollTo(0, Math.max(0, tip.getBoundingClientRect().top + window.scrollY - 30));
+      });
+      await mFrame.locator('#healthInfoTip').tap();
+      await mFrame.waitForSelector('.info-tip-bubble', { state: 'visible' });
+      const tipCapsuleCheck = await mobilePage.evaluate(() => {
+        const capBottom = document.querySelector('#test-mobile-host-header .header-actions').getBoundingClientRect().bottom;
+        const dash = document.getElementById('dash');
+        const frameTop = dash.getBoundingClientRect().top;
+        const bubble = dash.contentDocument.querySelector('.info-tip-bubble');
+        const br = bubble.getBoundingClientRect();
+        return { capBottom, screenBubbleTop: frameTop + br.top };
+      });
+      if (tipCapsuleCheck.screenBubbleTop < tipCapsuleCheck.capBottom + 8) {
+        throw new Error(`embedded mobile info-tip capsule check failed: ${JSON.stringify(tipCapsuleCheck)}`);
+      }
+      await mFrame.locator('#healthInfoTip').tap();
+      await mFrame.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0);
+
+      // Same-origin iframe positioned below the host header (no top overlap): must NOT apply the 74px fallback inset.
+      await mobilePage.setViewportSize({ width: 390, height: 554 });
+      await mobilePage.evaluate(() => {
+        const dash = document.getElementById('dash');
+        dash.style.height = 'calc(100dvh - 74px)';
+        dash.style.marginTop = '74px';
+      });
+      await mFrame.evaluate(() => window.scrollTo(0, 0));
+      await mFrame.locator('#exportButton').tap();
+      await mFrame.locator('#exportMenu.is-open').waitFor({ state: 'visible' });
+      await waitSettled('#exportMenu');
+      const belowHeaderCheck = await mobilePage.evaluate(() => {
+        const menu = document.getElementById('dash').contentDocument.getElementById('exportMenu');
+        const mr = menu.getBoundingClientRect();
+        return { placement: menu.dataset.placement, menuTop: mr.top };
+      });
+      if (belowHeaderCheck.placement !== 'top' || belowHeaderCheck.menuTop > 40) {
+        throw new Error(`same-origin iframe below host header must not subtract 74px inset: ${JSON.stringify(belowHeaderCheck)}`);
+      }
+      await mFrame.locator('#exportButton').tap();
+      await mFrame.waitForFunction(() => document.getElementById('exportMenu').hidden);
+    } finally {
+      await mobilePage.evaluate(() => {
+        document.getElementById('test-mobile-host-header')?.remove();
+        const dash = document.getElementById('dash');
+        if (dash) {
+          dash.style.height = '100dvh';
+          dash.style.marginTop = '';
+        }
+      });
+      await mobilePage.setViewportSize({ width: 390, height: 844 });
+    }
+
+    // True cross-origin mobile iframe (distinct localhost port): window.frameElement is null without throwing,
+    // so mobile embeddedTopSafeInset must still activate the 74px top safe fallback.
+    const crossServer = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;height:100%}</style></head><body><iframe id="dash" src="${dashboardURL}" style="width:100vw;height:100dvh;border:0;display:block"></iframe></body></html>`);
+    });
+    await new Promise((resolve) => crossServer.listen(0, '127.0.0.1', resolve));
+    const crossPage = await mobileContext.newPage();
+    try {
+      await crossPage.setViewportSize({ width: 390, height: 480 });
+      await crossPage.goto(`http://127.0.0.1:${crossServer.address().port}/`, { waitUntil: 'domcontentloaded' });
+      const crossFrameLocator = crossPage.frameLocator('#dash');
+      await crossFrameLocator.locator('#authView').waitFor({ state: 'visible' });
+      await authenticate(crossPage, { managementBase: host.managementBase, key: GOOD_KEY, frame: crossFrameLocator });
+      const cFrame = crossPage.frames().find((f) => f !== crossPage.mainFrame());
+      await cFrame.evaluate(() => window.scrollTo(0, 0));
+      await cFrame.locator('#exportButton').tap();
+      await cFrame.locator('#exportMenu.is-open').waitFor({ state: 'visible' });
+      await cFrame.waitForFunction(() => {
+        const el = document.getElementById('exportMenu');
+        if (!el || el.hidden) return false;
+        const t = getComputedStyle(el).transform;
+        return t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)';
+      });
+      const crossCheck = await cFrame.evaluate(() => {
+        const menu = document.getElementById('exportMenu');
+        const mr = menu.getBoundingClientRect();
+        return {
+          frameElementIsNull: window.frameElement === null,
+          placement: menu.dataset.placement,
+          menuTop: mr.top,
+        };
+      });
+      if (!crossCheck.frameElementIsNull || crossCheck.placement !== 'top' || crossCheck.menuTop < 70) {
+        throw new Error(`cross-origin mobile iframe must apply 74px top safe inset: ${JSON.stringify(crossCheck)}`);
+      }
+    } finally {
+      await crossPage.close();
+      crossServer.close();
+    }
   } finally {
     await mobileContext.close();
   }
