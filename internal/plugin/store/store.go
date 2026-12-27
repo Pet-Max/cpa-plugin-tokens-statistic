@@ -35,6 +35,11 @@ type Store struct {
 	cryptoMu         sync.RWMutex
 	activeGeneration uint64
 	generations      map[uint64]apikey.APIKeyCryptoGeneration
+	// epoch mirrors the actor's database instance identifier for lock-free
+	// reads by management handlers, which hold the runtime lock while they
+	// read data and the epoch together.
+	epochMu sync.RWMutex
+	epoch   string
 }
 
 func (s *Store) IsClosed() bool {
@@ -102,9 +107,28 @@ type storeActor struct {
 	lastPriceSync     *PriceSyncMetadata
 	priceSavedAt      *time.Time
 	costGeneration    uint64
+	// storeEpoch identifies the live database instance. It is replaced when
+	// the database is (re)opened, successfully restored, reset, or switched,
+	// never by retention pruning or ordinary writes and reads.
+	storeEpoch string
+	// entryVersionsCache memoizes per-model price versions for one book
+	// revision on one database instance (see entryVersions).
+	entryVersionsCache    map[string]string
+	entryVersionsRevision uint64
+	entryVersionsEpoch    string
+	// entryChangeRev records for each model the book revision that last added
+	// or changed its entry. With the content hash it makes up the entry
+	// version (see entryVersion), which therefore never recurs while the
+	// database instance lives. It exists only in memory and starts over with
+	// every new instance (see rotateStoreEpoch).
+	entryChangeRev map[string]uint64
 	// panicHook, when set, runs at command intake and is test-only: it lets
 	// tests inject a panic into the actor loop to exercise the recovery path.
-	panicHook            func()
+	panicHook func()
+	// resetGenerationHook, when set, runs where reset re-initializes the API
+	// key crypto generation and is test-only: it lets tests prove that a
+	// failure there leaves the reset database untouched.
+	resetGenerationHook  func() error
 	dashboardPreferences DashboardPreferences
 	apiKeyCiphertexts    map[string]string
 	apiKeyLabels         map[string]string
@@ -148,6 +172,8 @@ func OpenWithCrypto(config config.Config, crypto apikey.CryptoContext) (*Store, 
 		lease.release()
 		return nil, err
 	}
+	epoch := newStoreEpoch()
+	actor.storeEpoch = epoch
 	if pendingRollbackCleanup {
 		_ = os.Remove(config.DataPath + ".rollback")
 	}
@@ -161,15 +187,19 @@ func OpenWithCrypto(config config.Config, crypto apikey.CryptoContext) (*Store, 
 		costFlights:      make(map[costCacheKey]*costFlight),
 		activeGeneration: actor.activeGeneration,
 		generations:      cloneAPIKeyGenerations(actor.generations),
+		epoch:            epoch,
 	}
 	go store.run(actor)
 	go lease.monitor(store)
 	return store, nil
 }
 
-func (s *Store) Reset() error {
+// Reset clears all statistics. expectedEpoch must be the epoch the caller read
+// with the data it confirmed for this reset, so a reset confirmed on a page
+// that predates a restore cannot clear the restored database unnoticed.
+func (s *Store) Reset(expectedEpoch string) error {
 	result, err := requestStore(s, func(resp chan resetResult) any {
-		return resetCommand{resp: resp}
+		return resetCommand{expectedEpoch: expectedEpoch, resp: resp}
 	})
 	if err != nil {
 		return err
@@ -181,6 +211,14 @@ func (s *Store) Reset() error {
 	s.activeGeneration = result.generation
 	s.generations = cloneAPIKeyGenerations(result.generations)
 	s.cryptoMu.Unlock()
+	s.setEpoch(result.epoch)
+	// Cached cost scans belong to the cleared statistics; drop them instead of
+	// waiting for the generation counter to make them unreachable.
+	s.costMu.Lock()
+	s.costCache = make(map[costCacheKey]CostResponse)
+	s.costOrder = nil
+	s.costFlights = make(map[costCacheKey]*costFlight)
+	s.costMu.Unlock()
 	return nil
 }
 
@@ -384,6 +422,9 @@ func (a *storeActor) applyLoadedState(state loadedActorState) {
 	a.apiKeyLabels = state.apiKeyLabels
 	a.generations = state.generations
 	a.activeGeneration = state.activeGeneration
+	// A reloaded book is a different book even when its revision number
+	// happens to match the previous one.
+	a.entryVersionsCache = nil
 }
 
 // loadActorStateFromTx loads and validates persisted metadata, minute
@@ -434,7 +475,10 @@ func loadActorStateFromTx(tx *bolt.Tx, crypto apikey.CryptoContext, allowedGener
 		if err := json.Unmarshal(raw, &stored); err != nil {
 			return loadedActorState{}, fmt.Errorf("decode model prices: %w", err)
 		}
-		normalized, err := NormalizeModelPrices(stored)
+		// Books written before the merge result was checked may exceed the entry
+		// limit; they stay readable (and can be reduced through the normal save
+		// path) while every entry is still validated.
+		normalized, err := normalizeModelPricesUnbounded(stored)
 		if err != nil {
 			return loadedActorState{}, fmt.Errorf("validate model prices: %w", err)
 		}
@@ -620,8 +664,15 @@ func (a *storeActor) reconfigure(config config.Config, crypto apikey.CryptoConte
 	return nil
 }
 
+// reset clears the statistics and re-initializes the API key crypto state in
+// one database transaction. The in-memory state is only replaced after that
+// transaction committed, so a failure anywhere in it (including the crypto
+// generation initialization) leaves the database and the live state untouched
+// instead of reporting a failed reset over an already-cleared database.
 func (a *storeActor) reset() error {
 	now := time.Now().UTC()
+	var generation uint64
+	var generations map[uint64]apikey.APIKeyCryptoGeneration
 	if err := a.db.Update(func(tx *bolt.Tx) error {
 		if err := tx.DeleteBucket(hoursBucket); err != nil && !errors.Is(err, bolt.ErrBucketNotFound) {
 			return err
@@ -660,7 +711,19 @@ func (a *storeActor) reset() error {
 		if err := meta.Delete(apiKeyLabelsKey); err != nil {
 			return err
 		}
-		return meta.Delete(lastUsedKey)
+		if err := meta.Delete(lastUsedKey); err != nil {
+			return err
+		}
+		if a.resetGenerationHook != nil {
+			if err := a.resetGenerationHook(); err != nil {
+				return err
+			}
+		}
+		var err error
+		// Generation metadata was just removed, so activation initializes a fresh
+		// empty generation set within the same transaction.
+		generation, generations, err = activateAPIKeyGeneration(meta, make(map[uint64]apikey.APIKeyCryptoGeneration), a.crypto, now)
+		return err
 	}); err != nil {
 		return fmt.Errorf("reset database: %w", err)
 	}
@@ -674,17 +737,8 @@ func (a *storeActor) reset() error {
 	a.lastUsed = time.Time{}
 	a.apiKeyCiphertexts = make(map[string]string)
 	a.apiKeyLabels = make(map[string]string)
-	a.generations = make(map[uint64]apikey.APIKeyCryptoGeneration)
-	a.activeGeneration = 0
-	if a.crypto.Enabled {
-		if err := a.db.Update(func(tx *bolt.Tx) error {
-			var err error
-			a.activeGeneration, a.generations, err = activateAPIKeyGeneration(tx.Bucket(metaBucket), a.generations, a.crypto, now)
-			return err
-		}); err != nil {
-			return fmt.Errorf("reset API key generation: %w", err)
-		}
-	}
+	a.generations = generations
+	a.activeGeneration = generation
 	a.costGeneration++
 	return nil
 }

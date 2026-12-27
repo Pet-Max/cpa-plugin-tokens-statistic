@@ -426,7 +426,12 @@ func (s *Store) scanCostsWithView(snapshot costQuerySnapshot, groupSpec *GroupSp
 			addEstimatedCost(&seriesAmounts, cost)
 			models[mKey] = modelAmounts
 			series[sKey] = seriesAmounts
-			if !cost.Priced {
+			// Only a request without a usable price belongs in the missing-price
+			// list. A request that is unpriced for another reason (unclear
+			// accounting basis, an unsupported tier) has a price, and a request
+			// that is partly priced because one billing step has no price still
+			// needs one.
+			if slices.Contains(cost.MissingReasons, "missing_price") {
 				missing[mKey]++
 			}
 		}

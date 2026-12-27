@@ -46,13 +46,29 @@ type ExportFilters struct {
 	RequestModel   string
 	RequestSource  string
 	RequestResult  string
+	// ModelKind qualifies Model and RequestModelKind qualifies RequestModel
+	// (see ModelKind). ExcludedKind qualifies ExcludedModels, and
+	// ExcludeUntitled leaves out requests without a model name.
+	ModelKind        ModelKind
+	ExcludedKind     ModelKind
+	ExcludeUntitled  bool
+	RequestModelKind ModelKind
 }
 
+// QueryExportWithOptions exports both tables with every group field enabled.
 func (s *Store) QueryExportWithOptions(queryRange Range, filter Filter, opts QueryOptions, tables ExportFilters) (ExportSnapshot, error) {
+	return s.QueryExportGroupedBy(queryRange, filter, allGroupFields(), opts, tables)
+}
+
+// QueryExportGroupedBy builds the model rows with the grouping of the paged
+// group endpoint (see ParseGroupSpec), so a dashboard that hides dimension
+// columns exports the rows it shows. The request rows do not depend on the
+// grouping; both tables come from one database and price snapshot.
+func (s *Store) QueryExportGroupedBy(queryRange Range, filter Filter, spec GroupSpec, opts QueryOptions, tables ExportFilters) (ExportSnapshot, error) {
 	if tables.RequestResult != "" && tables.RequestResult != "success" && tables.RequestResult != "failed" {
 		return ExportSnapshot{}, errs.WithStatus(400, "result must be success or failed")
 	}
-	groups, snapshot, err := s.acquireGroupCostSnapshot(queryRange, filter, allGroupFields(), opts)
+	groups, snapshot, err := s.acquireGroupCostSnapshot(queryRange, filter, spec, opts)
 	if err != nil {
 		return ExportSnapshot{}, err
 	}
@@ -70,17 +86,10 @@ func exportFromSnapshot(snapshot costQuerySnapshot, queryRange Range, filter Fil
 	// Groups retain aggregate-only history and its incomplete cost coverage.
 	// Table-local model filters do not restrict the request-detail dataset.
 	for _, group := range groups {
-		if tables.Model != "" && !ModelFilterMatches(tables.Model, group.Model) {
+		if (tables.Model != "" || tables.ModelKind != "") && !tables.ModelKind.matches(tables.Model, group.Model) {
 			continue
 		}
-		excluded := false
-		for _, model := range tables.ExcludedModels {
-			if ModelFilterMatches(model, group.Model) {
-				excluded = true
-				break
-			}
-		}
-		if !excluded {
+		if !ModelIsExcluded(group.Model, tables.ExcludedModels, tables.ExcludedKind, tables.ExcludeUntitled) {
 			result.Groups = append(result.Groups, group)
 		}
 	}
@@ -112,7 +121,7 @@ func exportFromSnapshot(snapshot costQuerySnapshot, queryRange Range, filter Fil
 		if item.Sequence > snapshot.HighWater || !matchesScope(snapshot.Scope, item.NonGenerate) {
 			continue
 		}
-		requestIncluded := requestFilter.matches(item.Dimensions) && (tables.RequestModel == "" || ModelFilterMatches(tables.RequestModel, item.Model)) &&
+		requestIncluded := requestFilter.matches(item.Dimensions) && ((tables.RequestModel == "" && tables.RequestModelKind == "") || tables.RequestModelKind.matches(tables.RequestModel, item.Model)) &&
 			(tables.RequestResult == "" || tables.RequestResult == "failed" && item.Failed || tables.RequestResult == "success" && !item.Failed)
 		if !requestIncluded {
 			continue

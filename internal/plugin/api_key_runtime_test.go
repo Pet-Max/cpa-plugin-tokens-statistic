@@ -86,6 +86,7 @@ func TestRestoreResponsePublishesActiveGenerationBeforeNextUsage(t *testing.T) {
 		Headers: http.Header{
 			"Content-Type":      []string{"application/octet-stream"},
 			"X-Confirm-Restore": []string{"replace"},
+			StoreEpochHeader:    []string{targetStore.StoreEpoch()},
 		},
 		Body: backup,
 	})
@@ -153,9 +154,11 @@ func TestResetResponsePublishesRecreatedGenerationBeforeNextUsage(t *testing.T) 
 	runtime.apiKeyGeneration, runtime.apiKeyGenerations = st.APIKeyCryptoState()
 	defer runtime.shutdown()
 
+	resetHeaders := http.Header{"Content-Type": []string{"application/json"}}
+	resetHeaders.Set(StoreEpochHeader, st.StoreEpoch())
 	response, err := runtime.resetResponse(pluginapi.ManagementRequest{
 		Method:  http.MethodPost,
-		Headers: http.Header{"Content-Type": []string{"application/json"}},
+		Headers: resetHeaders,
 		Body:    []byte(`{"confirm":"reset"}`),
 	})
 	if err != nil || response.StatusCode != http.StatusOK {
@@ -207,7 +210,7 @@ func TestConcurrentUsageKeepsInFlightCryptoGeneration(t *testing.T) {
 	}
 	runtime := &pluginRuntime{store: st, config: config, crypto: ctx}
 	defer runtime.shutdown()
-	if err := st.Reset(); err != nil {
+	if err := st.Reset(st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 

@@ -247,7 +247,7 @@ func TestStoreModelPriceSyncPreservesManualOverrides(t *testing.T) {
 	response, err := st.ApplyModelPriceSync(map[string]store.ModelPrice{
 		"manual": {Input: 99, Source: store.PriceSourceModelsDev},
 		"synced": {Input: 2, Source: store.PriceSourceModelsDev, CatalogProvider: "openai"},
-	}, settings, store.PriceSyncMetadata{Observed: 2, Matched: 2, CompletedAt: time.Now().UTC()}, 1)
+	}, settings, store.PriceSyncMetadata{Observed: 2, Matched: 2, CompletedAt: time.Now().UTC()}, 1, st.StoreEpoch())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestPriceBookPersistsSyncMetadata(t *testing.T) {
 	settings := store.PriceSyncSettings{ProviderPriority: []string{"anthropic"}, IgnoredSuffixes: []string{"-preview"}}
 	if _, err := st.ApplyModelPriceSync(map[string]store.ModelPrice{
 		"m": {Input: 3, Source: store.PriceSourceModelsDev, ContextTiers: []store.ContextPriceTier{{Threshold: 200_000, Input: 6}}},
-	}, settings, store.PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0); err != nil {
+	}, settings, store.PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0, st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -303,7 +303,7 @@ func TestSavingUnchangedSyncedPricePreservesSource(t *testing.T) {
 	defer st.Close()
 	response, err := st.ApplyModelPriceSync(map[string]store.ModelPrice{
 		"m": {Input: 3, Source: store.PriceSourceModelsDev, CatalogProvider: "anthropic", CatalogModel: "m"},
-	}, store.DefaultPriceSyncSettings(), store.PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0)
+	}, store.DefaultPriceSyncSettings(), store.PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0, st.StoreEpoch())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +336,7 @@ func TestPriceSaveDeletesEntriesByOmission(t *testing.T) {
 	defer st.Close()
 	response, err := st.ApplyModelPriceSync(map[string]store.ModelPrice{
 		"synced": {Input: 3, Source: store.PriceSourceModelsDev},
-	}, store.DefaultPriceSyncSettings(), store.PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0)
+	}, store.DefaultPriceSyncSettings(), store.PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0, st.StoreEpoch())
 	if err != nil {
 		t.Fatal(err)
 	}

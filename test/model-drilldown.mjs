@@ -1,11 +1,11 @@
 // Unnamed-model drill-down probe: clicking the localized "unnamed model"
-// dimension row must send the locale-neutral __untitled__ filter to every
-// server query (groups / requests / scope_model / CSV exports), and the reset
-// button must clear the drill-down completely.
+// dimension row must select requests without a model name by kind
+// (model_kind=untitled) in every server query (groups / requests), never by
+// the localized label, and the reset button must clear the drill-down completely.
 //
-// Contract check: the dashboard must send the locale-neutral __untitled__
-// sentinel rather than a localized label so non-zh-CN locales still match rows
-// on the server (ModelFilterMatches).
+// Contract check: the dashboard must send the locale-neutral kind rather than a
+// localized label, the legacy __untitled__ sentinel, or its internal identity,
+// so non-zh-CN locales still match rows on the server (ModelKind.matches).
 import { chromium } from 'playwright-core';
 import { mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -68,11 +68,13 @@ try {
   page.on('request', (r) => {
     const u = new URL(r.url());
     const model = u.searchParams.get('model');
+    // Requests without a model name are selected by kind; the name stays empty for them.
+    const kind = u.searchParams.get('model_kind');
     const endpoint = u.pathname.slice(u.pathname.lastIndexOf('/'));
     if (u.pathname.endsWith('/requests') || u.pathname.endsWith('/groups')) {
-      sentQueries.push({ endpoint, model });
+      sentQueries.push({ endpoint, model, kind });
     }
-    allRequests.push({ endpoint, model });
+    allRequests.push({ endpoint, model, kind });
   });
 
   await page.goto(dashboardURL, { waitUntil: 'domcontentloaded' });
@@ -92,7 +94,8 @@ try {
     }
     return false;
   };
-  const isUntitled = (q) => q.model === '__untitled__';
+  const isUntitled = (q) => q.model === null && q.kind === 'untitled';
+  const isUnfiltered = (q) => q.model === null && q.kind === null;
 
   check('subtitle hidden before drill-down', await page.locator('#analysisSubtitle').isHidden());
   const beforeDrill = sentQueries.length;
@@ -100,9 +103,10 @@ try {
   await page.locator('.model-cell', { hasText: untitledLabel }).first().click();
   const drilledGroups = await waitSent((q) => q.endpoint === '/groups' && isUntitled(q), beforeDrill);
   const drilledRequests = await waitSent((q) => q.endpoint === '/requests' && isUntitled(q), beforeDrill);
-  check('drill-down sends __untitled__ to groups', drilledGroups, JSON.stringify(sentQueries.slice(beforeDrill)));
-  check('drill-down sends __untitled__ to requests', drilledRequests, JSON.stringify({ captured: sentQueries.slice(beforeDrill), allAfterClick: allRequests.slice(beforeClick) }));
+  check('drill-down sends the unnamed model kind to groups', drilledGroups, JSON.stringify(sentQueries.slice(beforeDrill)));
+  check('drill-down sends the unnamed model kind to requests', drilledRequests, JSON.stringify({ captured: sentQueries.slice(beforeDrill), allAfterClick: allRequests.slice(beforeClick) }));
   check('drill-down does not send the localized label', !sentQueries.some((q) => q.model === untitledLabel), JSON.stringify(sentQueries));
+  check('drill-down sends neither the legacy sentinel nor the internal identity', !sentQueries.some((q) => q.model === '__untitled__' || (q.model || '').includes('\u0000')), JSON.stringify(sentQueries));
 
   const subtitle = await page.locator('#analysisSubtitle').textContent();
   check('subtitle visible during drill-down', await page.locator('#analysisSubtitle').isVisible());
@@ -118,7 +122,7 @@ try {
   // Reset must clear everything and reload unfiltered.
   const beforeReset = sentQueries.length;
   await page.click('#resetModelButton');
-  const resetCleared = await waitSent((q) => q.model === null, beforeReset);
+  const resetCleared = await waitSent((q) => isUnfiltered(q), beforeReset);
   check('reset reloads groups and requests without a model filter', resetCleared, JSON.stringify(sentQueries.slice(beforeReset)));
   check('reset hides the button', await page.locator('#resetModelButton').isHidden());
   check('subtitle hidden after reset', await page.locator('#analysisSubtitle').isHidden());

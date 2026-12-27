@@ -150,7 +150,7 @@ func TestRestoreAcceptsDifferentCryptoIdentityAndPreservesHistory(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer storeB.Close()
-	if err := storeB.RestoreBackup(backup); err != nil {
+	if err := storeB.RestoreBackup(backup, storeB.StoreEpoch()); err != nil {
 		t.Fatalf("restore rejected a different crypto identity: %v", err)
 	}
 	stats, err := storeB.Query("24h")

@@ -26,6 +26,9 @@ const c = {
   loadRequests() { return Promise.resolve(); }, loadGroups() { return Promise.resolve(); }, loadHealth() {},
   trendsLoadSequence: 0, statsTrendsURL: 'trend', fetchLatestPriceBook() {}, costsURL: 'cost',
   currentDimensionGroups: [], dimensionTotal: 0, text() {}, renderAnalysis() {}, renderVisuals() {},
+  // State of a load round (see beginRound) and the counters it bumps.
+  scopeEpoch: 0, activeRounds: new Set(), backgroundLoad: false, backgroundTick: false, apiKeyInfoSequence: 0, priceBookRevision: 0,
+  syncAPIKeyOptions() { return true; },
 };
 vm.createContext(c);
 vm.runInContext(source, c);

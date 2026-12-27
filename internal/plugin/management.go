@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -21,6 +22,50 @@ import (
 )
 
 var pluginIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// StoreEpochHeader carries the database instance identifier. Every management
+// response that serves database state names the instance the data came from
+// (the exchange rate is the exception: it is not database state), and every
+// write must echo the instance its caller read (see store.StoreEpoch): a page
+// opened before a restore, reset, or reopen is answered with 409
+// store_epoch_mismatch instead of writing into the database that replaced the
+// one it displays.
+const StoreEpochHeader = "X-Store-Epoch"
+
+// errStoreEpochMismatch mirrors the store's rejection for requests that can
+// be turned away before reaching it.
+var errStoreEpochMismatch = errs.WithCode(http.StatusConflict, "store_epoch_mismatch", "the database was reopened, restored, or reset after this page was loaded; reload the page and retry")
+
+// storeEpochFromRequest returns the instance a write claims to be based on.
+// A write without an epoch is rejected exactly like one with a stale epoch.
+func storeEpochFromRequest(request pluginapi.ManagementRequest) (string, error) {
+	epoch := strings.TrimSpace(request.Headers.Get(StoreEpochHeader))
+	if epoch == "" {
+		return "", errs.WithCode(http.StatusConflict, "store_epoch_mismatch", "the X-Store-Epoch header is required for writes; reload the page so it reflects the current database")
+	}
+	return epoch, nil
+}
+
+// errorResponse renders err as a JSON error body together with its stable
+// code (see errs.WithCode) whenever it has one.
+func errorResponse(err error) pluginapi.ManagementResponse {
+	body := map[string]any{"error": err.Error()}
+	if code := errs.Code(err); code != "" {
+		body["code"] = code
+	}
+	return jsonResponse(errs.HTTPStatus(err), body)
+}
+
+// stampStoreEpoch records on a read response which database instance produced
+// its data. The caller holds r.mu for the whole read, so the epoch cannot
+// change between the data and the stamp: restore, reset, and reconfiguration
+// take r.mu exclusively.
+func (r *pluginRuntime) stampStoreEpoch(response pluginapi.ManagementResponse) pluginapi.ManagementResponse {
+	if r.store != nil {
+		response.Headers.Set(StoreEpochHeader, r.store.StoreEpoch())
+	}
+	return response
+}
 
 type managementRegistrationResponse struct {
 	Routes    []pluginapi.ManagementRoute `json:"routes,omitempty"`
@@ -353,23 +398,26 @@ func (r *pluginRuntime) statsResponse(request pluginapi.ManagementRequest) (plug
 	}
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	apiKeyIdentities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	stats, err := r.store.QueryStatsWithOptions(queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), opts)
+	filter, err := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
 	if err != nil {
-		status := errs.HTTPStatus(err)
-		return jsonResponse(status, map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
+	}
+	stats, err := r.store.QueryStatsWithOptions(queryRange, filter, opts)
+	if err != nil {
+		return errorResponse(err), nil
 	}
 	_, generations := r.store.APIKeyCryptoState()
-	return r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations), nil
+	return r.stampStoreEpoch(r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations)), nil
 }
 
 func (r *pluginRuntime) statsFilter(request pluginapi.ManagementRequest) (store.Range, store.Filter, error) {
@@ -384,17 +432,81 @@ func (r *pluginRuntime) statsFilter(request pluginapi.ManagementRequest) (store.
 	if err != nil {
 		return store.Range{}, store.Filter{}, err
 	}
-	return queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), nil
+	filter, err := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
+	if err != nil {
+		return store.Range{}, store.Filter{}, err
+	}
+	return queryRange, filter, nil
 }
 
-// scopeModelFilter applies the dashboard-wide model filter (scope_model) on
-// top of the per-surface filters; the requests and groups endpoints keep
-// their own local `model` parameter for table-level narrowing.
-func scopeModelFilter(request pluginapi.ManagementRequest, filter store.Filter) store.Filter {
-	if model := store.NormalizeDimension(request.Query.Get("scope_model")); model != "" {
-		filter.Model = store.CompactModelName(model)
+// scopeModelFilter applies the dashboard-wide model filter (scope_model with
+// its optional kind) on top of the per-surface filters; the requests, groups,
+// and export endpoints keep their own local `model` parameter for
+// table-level narrowing.
+func scopeModelFilter(request pluginapi.ManagementRequest, filter store.Filter) (store.Filter, error) {
+	model, kind, err := modelFilterFromQuery(request.Query, "scope_model", true)
+	if err != nil {
+		return store.Filter{}, err
 	}
-	return filter
+	filter.Model, filter.ModelKind = store.CompactModelName(model), kind
+	return filter, nil
+}
+
+// modelFilterFromQuery reads a model filter value together with its optional
+// kind, named like the value's parameter with a "_kind" suffix: "named" for
+// the model that carries the value as its name, "untitled" for requests
+// without a model name. Without a kind the value keeps its older meaning. A
+// kind that does not fit the value is a parameter error, not another filter.
+// normalize says whether the value is normalized like scope_model, model, and
+// exclude_model are; request_model and the request table's model are
+// compared as sent, as before.
+func modelFilterFromQuery(query url.Values, nameParameter string, normalize bool) (string, store.ModelKind, error) {
+	kindParameter := nameParameter + "_kind"
+	if len(query[kindParameter]) > 1 {
+		return "", "", errs.WithStatus(http.StatusBadRequest, "%s must not be repeated", kindParameter)
+	}
+	kind, err := store.ParseModelKind(query.Get(kindParameter))
+	if err != nil {
+		return "", "", errs.WithStatus(http.StatusBadRequest, "%s must be named or untitled", kindParameter)
+	}
+	name := query.Get(nameParameter)
+	if normalize {
+		name = store.NormalizeDimension(name)
+	}
+	switch kind {
+	case store.ModelKindNamed:
+		if strings.TrimSpace(name) == "" {
+			return "", "", errs.WithStatus(http.StatusBadRequest, "%s is required when %s is named", nameParameter, kindParameter)
+		}
+	case store.ModelKindUntitled:
+		if name != "" {
+			return "", "", errs.WithStatus(http.StatusBadRequest, "%s cannot be combined with %s untitled", nameParameter, kindParameter)
+		}
+	}
+	return name, kind, nil
+}
+
+// modelExclusionsFromQuery reads which models are left out of the model rows:
+// the exclude_model names under their optional kind, and exclude_untitled=1
+// for requests without a model name.
+func modelExclusionsFromQuery(query url.Values) ([]string, store.ModelKind, bool, error) {
+	if len(query["exclude_model_kind"]) > 1 {
+		return nil, "", false, errs.WithStatus(http.StatusBadRequest, "exclude_model_kind must not be repeated")
+	}
+	kind, err := store.ParseModelKind(query.Get("exclude_model_kind"))
+	if err != nil {
+		return nil, "", false, errs.WithStatus(http.StatusBadRequest, "exclude_model_kind must be named or untitled")
+	}
+	if raw := query.Get("exclude_untitled"); raw != "" && raw != "1" {
+		return nil, "", false, errs.WithStatus(http.StatusBadRequest, "exclude_untitled must be 1")
+	}
+	var excluded []string
+	for _, model := range query["exclude_model"] {
+		if model = store.NormalizeDimension(model); model != "" {
+			excluded = append(excluded, model)
+		}
+	}
+	return excluded, kind, query.Get("exclude_untitled") == "1", nil
 }
 
 func (r *pluginRuntime) initialStatsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
@@ -402,22 +514,22 @@ func (r *pluginRuntime) initialStatsResponse(request pluginapi.ManagementRequest
 	defer r.mu.RUnlock()
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, filter, err := r.statsFilter(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	granularity, err := store.ParseGranularity(request.Query.Get("granularity"))
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	stats, err := r.store.QueryInitialStatsWithOptions(queryRange, filter, granularity, opts)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	_, generations := r.store.APIKeyCryptoState()
-	return r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations), nil
+	return r.stampStoreEpoch(r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations)), nil
 }
 
 func (r *pluginRuntime) statsTrendResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
@@ -425,21 +537,21 @@ func (r *pluginRuntime) statsTrendResponse(request pluginapi.ManagementRequest) 
 	defer r.mu.RUnlock()
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, filter, err := r.statsFilter(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	granularity, err := store.ParseGranularity(request.Query.Get("granularity"))
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	stats, err := r.store.QueryStatsTrendWithOptions(queryRange, filter, granularity, opts)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	return jsonResponse(http.StatusOK, stats), nil
+	return r.stampStoreEpoch(jsonResponse(http.StatusOK, stats)), nil
 }
 
 // healthStatsResponse serves the dashboard health panel. Unlike every other
@@ -454,21 +566,23 @@ func (r *pluginRuntime) healthStatsResponse(request pluginapi.ManagementRequest)
 	}
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	apiKeyIdentities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	filter := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
+	filter, err := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
+	if err != nil {
+		return errorResponse(err), nil
+	}
 	health, err := r.store.QueryHealthWithOptions(filter, opts)
 	if err != nil {
-		status := errs.HTTPStatus(err)
-		return jsonResponse(status, map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	health.WarnPercent = r.config.HealthWarn
 	health.CritPercent = r.config.HealthCrit
-	return jsonResponse(http.StatusOK, health), nil
+	return r.stampStoreEpoch(jsonResponse(http.StatusOK, health)), nil
 }
 
 func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
@@ -476,62 +590,46 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 	defer r.mu.RUnlock()
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, filter, err := r.statsFilter(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
+	localModel, localKind, err := modelFilterFromQuery(request.Query, "model", true)
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	// The dashboard-wide filter and the table's own one both apply, here as in
+	// the request table and the export: the query runs on what they share, and
+	// selects nothing when they share nothing.
 	disjointModelFilter := false
-	if localModel := store.NormalizeDimension(request.Query.Get("model")); localModel != "" {
-		if filter.Model == "" {
-			filter.Model = localModel
-		} else {
-			sameModel := store.ModelFilterMatches(filter.Model, localModel) ||
-				store.ModelFilterMatches(localModel, filter.Model) ||
-				(store.ModelFilterMatches(filter.Model, "") && store.ModelFilterMatches(localModel, ""))
-			if !sameModel {
-				disjointModelFilter = true
-			}
-		}
+	if localModel != "" || localKind != "" {
+		kind, name, overlap := store.IntersectModelFilter(filter.ModelKind, filter.Model, localKind, localModel)
+		disjointModelFilter = !overlap
+		filter.ModelKind, filter.Model = kind, name
 	}
 	spec, err := store.ParseGroupSpec(request.Query["group_by"])
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	excludedModels := make(map[string]struct{}, len(request.Query["exclude_model"]))
-	for _, model := range request.Query["exclude_model"] {
-		if model = store.NormalizeDimension(model); model != "" {
-			excludedModels[model] = struct{}{}
-		}
+	excludedModels, excludedKind, excludeUntitled, err := modelExclusionsFromQuery(request.Query)
+	if err != nil {
+		return errorResponse(err), nil
 	}
 	var stats store.GroupStatsPage
 	if disjointModelFilter {
-		stats = store.GroupStatsPage{
-			SchemaVersion: 2,
-			GeneratedAt:   time.Now().UTC(),
-			Range:         queryRange.Name,
-			Scope:         opts.Scope,
-			Items:         []store.GroupStats{},
-			Total:         0,
-		}
+		stats, err = r.store.QueryEmptyGroupsWithOptions(queryRange, opts)
 	} else {
 		stats, err = r.store.QueryGroupsWithCosts(queryRange, filter, spec, opts)
-		if err != nil {
-			return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
-		}
 	}
-	if len(excludedModels) > 0 {
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	if len(excludedModels) > 0 || excludeUntitled {
 		items := stats.Items[:0]
 		for _, item := range stats.Items {
-			excluded := false
-			for model := range excludedModels {
-				if store.ModelFilterMatches(model, item.Model) {
-					excluded = true
-					break
-				}
-			}
-			if !excluded {
+			if !store.ModelIsExcluded(item.Model, excludedModels, excludedKind, excludeUntitled) {
 				items = append(items, item)
 			}
 		}
@@ -540,11 +638,11 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 	}
 	sortKey := request.Query.Get("sort")
 	if err := sortGroupStats(stats.Items, sortKey, request.Query.Get("direction")); err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	offset, err := parseNonNegativeQueryInt(request.Query.Get("offset"), 0, "offset")
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	limit, err := parseNonNegativeQueryInt(request.Query.Get("limit"), store.DefaultRequestPageSize, "limit")
 	if err != nil || limit < 1 || limit > store.MaxDashboardPageSize {
@@ -559,7 +657,7 @@ func (r *pluginRuntime) groupsStatsResponse(request pluginapi.ManagementRequest)
 	}
 	stats.Items = stats.Items[offset:end]
 	_, generations := r.store.APIKeyCryptoState()
-	return r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations), nil
+	return r.stampStoreEpoch(r.sensitiveJSONResponse(http.StatusOK, &stats, r.crypto, generations)), nil
 }
 
 func sortGroupStats(items []store.GroupStats, sortKey, direction string) error {
@@ -573,7 +671,7 @@ func sortGroupStats(items []store.GroupStats, sortKey, direction string) error {
 		return errs.WithStatus(http.StatusBadRequest, "direction must be asc or desc")
 	}
 	numeric := map[string]bool{"requests": true, "failed_requests": true, "input_tokens": true, "output_tokens": true, "reasoning_tokens": true, "cache_read_tokens": true, "cache_creation_tokens": true, "total_tokens": true, "average_latency_ns": true, "average_ttft_ns": true, "estimated_cost": true}
-	text := map[string]bool{"model": true, "provider": true, "api_key": true, "alias": true, "source": true, "executor_type": true, "auth_type": true, "service_tier": true, "reasoning_effort": true, "price_source": true}
+	text := map[string]bool{"model": true, "provider": true, "api_key": true, "alias": true, "response_model": true, "source": true, "executor_type": true, "auth_type": true, "service_tier": true, "reasoning_effort": true, "price_source": true}
 	if !numeric[sortKey] && !text[sortKey] {
 		return errs.WithStatus(http.StatusBadRequest, "unsupported group sort %q", sortKey)
 	}
@@ -587,6 +685,8 @@ func sortGroupStats(items []store.GroupStats, sortKey, direction string) error {
 			return item.APIKeyHash
 		case "alias":
 			return item.Alias
+		case "response_model":
+			return item.ResponseModel
 		case "source":
 			return item.Source
 		case "executor_type":
@@ -671,19 +771,19 @@ func sortGroupStats(items []store.GroupStats, sortKey, direction string) error {
 func (r *pluginRuntime) requestsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	offset, err := parseNonNegativeQueryInt(request.Query.Get("offset"), 0, "offset")
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	limit, err := parseNonNegativeQueryInt(request.Query.Get("limit"), store.DefaultRequestPageSize, "limit")
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -692,24 +792,32 @@ func (r *pluginRuntime) requestsResponse(request pluginapi.ManagementRequest) (p
 	}
 	apiKeyIdentities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	page, err := r.store.QueryRequestPageWithOptions(queryRange, offset, limit, request.Query.Get("model"), scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), request.Query.Get("result"), opts)
+	localModel, localKind, err := modelFilterFromQuery(request.Query, "model", false)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
+	}
+	filter, err := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	page, err := r.store.QueryRequestPageWithModelKind(queryRange, offset, limit, localModel, localKind, filter, request.Query.Get("result"), opts)
+	if err != nil {
+		return errorResponse(err), nil
 	}
 	_, generations := r.store.APIKeyCryptoState()
-	return r.sensitiveJSONResponse(http.StatusOK, &page, r.crypto, generations), nil
+	return r.stampStoreEpoch(r.sensitiveJSONResponse(http.StatusOK, &page, r.crypto, generations)), nil
 }
 
 func (r *pluginRuntime) exportResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -718,40 +826,62 @@ func (r *pluginRuntime) exportResponse(request pluginapi.ManagementRequest) (plu
 	}
 	identities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	filter := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), identities))
-	tables := store.ExportFilters{
-		Model:         store.NormalizeDimension(request.Query.Get("model")),
-		RequestModel:  request.Query.Get("request_model"),
-		RequestSource: request.Query.Get("request_source"),
-		RequestResult: request.Query.Get("request_result"),
-	}
-	// Group exclusions use the same normalization as the paged group endpoint.
-	for _, model := range request.Query["exclude_model"] {
-		if model = store.NormalizeDimension(model); model != "" {
-			tables.ExcludedModels = append(tables.ExcludedModels, model)
-		}
-	}
-	payload, err := r.store.QueryExportWithOptions(queryRange, filter, opts, tables)
+	filter, err := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), identities))
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
+	}
+	// The model rows follow the page's visible dimension columns; a request
+	// without group_by keeps every group field.
+	spec, err := store.ParseGroupSpec(request.Query["group_by"])
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	// Each table keeps its own model filter; both use the same parsing and
+	// exclusions as the paged endpoints.
+	tableModel, tableKind, err := modelFilterFromQuery(request.Query, "model", true)
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	requestModel, requestKind, err := modelFilterFromQuery(request.Query, "request_model", false)
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	excludedModels, excludedKind, excludeUntitled, err := modelExclusionsFromQuery(request.Query)
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	tables := store.ExportFilters{
+		Model:            tableModel,
+		ModelKind:        tableKind,
+		RequestModel:     requestModel,
+		RequestModelKind: requestKind,
+		RequestSource:    request.Query.Get("request_source"),
+		RequestResult:    request.Query.Get("request_result"),
+		ExcludedModels:   excludedModels,
+		ExcludedKind:     excludedKind,
+		ExcludeUntitled:  excludeUntitled,
+	}
+	payload, err := r.store.QueryExportGroupedBy(queryRange, filter, spec, opts, tables)
+	if err != nil {
+		return errorResponse(err), nil
 	}
 	if err := sortGroupStats(payload.Groups, request.Query.Get("sort"), request.Query.Get("direction")); err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	_, generations := r.store.APIKeyCryptoState()
-	return r.sensitiveJSONResponse(http.StatusOK, &payload, r.crypto, generations), nil
+	return r.stampStoreEpoch(r.sensitiveJSONResponse(http.StatusOK, &payload, r.crypto, generations)), nil
 }
 
 func (r *pluginRuntime) costsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	opts, err := queryOptionsFromRequest(request)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	queryRange, err := store.RangeFromQuery(request.Query.Get("range"), request.Query.Get("start"), request.Query.Get("end"), time.Now().UTC())
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -760,14 +890,18 @@ func (r *pluginRuntime) costsResponse(request pluginapi.ManagementRequest) (plug
 	}
 	apiKeyIdentities, err := apiKeyIdentitiesFromRequest(request, r.store)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	costs, err := r.store.QueryCostsWithOptions(queryRange, scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities)), opts)
+	filter, err := scopeModelFilter(request, store.NewFilterFromIdentities(request.Query.Get("source"), apiKeyIdentities))
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
+	}
+	costs, err := r.store.QueryCostsWithOptions(queryRange, filter, opts)
+	if err != nil {
+		return errorResponse(err), nil
 	}
 	_, generations := r.store.APIKeyCryptoState()
-	return r.sensitiveJSONResponse(http.StatusOK, &costs, r.crypto, generations), nil
+	return r.stampStoreEpoch(r.sensitiveJSONResponse(http.StatusOK, &costs, r.crypto, generations)), nil
 }
 
 func apiKeyIdentitiesFromRequest(request pluginapi.ManagementRequest, store *store.Store) ([]string, error) {
@@ -831,37 +965,39 @@ func (r *pluginRuntime) exchangeRateResponse() (pluginapi.ManagementResponse, er
 	r.mu.Unlock()
 	rate, err := service.latest()
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	return jsonResponse(http.StatusOK, rate), nil
 }
 
 func (r *pluginRuntime) pricesResponse() (pluginapi.ManagementResponse, error) {
+	// The read lock is held through the query so the stamped epoch belongs to
+	// the same database instance as the returned book.
 	r.mu.RLock()
-	store := r.store
-	r.mu.RUnlock()
-	if store == nil {
+	defer r.mu.RUnlock()
+	if r.store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	priceBook, err := store.QueryPriceBook()
+	priceBook, err := r.store.QueryPriceBook()
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	return jsonResponse(http.StatusOK, priceBook), nil
+	response := jsonResponse(http.StatusOK, priceBook)
+	response.Headers.Set(StoreEpochHeader, priceBook.StoreEpoch)
+	return response, nil
 }
 
 func (r *pluginRuntime) preferencesResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
-	store := r.store
-	r.mu.RUnlock()
-	if store == nil {
+	defer r.mu.RUnlock()
+	if r.store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	preferences, err := store.QueryDashboardPreferences()
+	preferences, err := r.store.QueryDashboardPreferences()
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	return jsonResponse(http.StatusOK, preferences), nil
+	return r.stampStoreEpoch(jsonResponse(http.StatusOK, preferences)), nil
 }
 
 func (r *pluginRuntime) saveDashboardPreferencesResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
@@ -874,23 +1010,31 @@ func (r *pluginRuntime) saveDashboardPreferencesResponse(request pluginapi.Manag
 	}
 	preferences, err := dashboardPreferencesFromBody(request.Body)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	return r.persistDashboardPreferences(preferences)
+	epoch, err := storeEpochFromRequest(request)
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	return r.persistDashboardPreferences(preferences, epoch)
 }
 
-func (r *pluginRuntime) persistDashboardPreferences(preferences store.DashboardPreferences) (pluginapi.ManagementResponse, error) {
+func (r *pluginRuntime) persistDashboardPreferences(preferences store.DashboardPreferences, epoch string) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	store := r.store
 	r.mu.RUnlock()
 	if store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	preferences, err := store.SaveDashboardPreferences(preferences)
+	preferences, err := store.SaveDashboardPreferences(preferences, epoch)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	return jsonResponse(http.StatusOK, preferences), nil
+	// The write succeeded under the caller's epoch; stamping that same value
+	// keeps the response consistent even if a restore follows immediately.
+	response := jsonResponse(http.StatusOK, preferences)
+	response.Headers.Set(StoreEpochHeader, epoch)
+	return response, nil
 }
 
 func dashboardPreferencesFromBody(raw []byte) (store.DashboardPreferences, error) {
@@ -905,6 +1049,18 @@ func dashboardPreferencesFromBody(raw []byte) (store.DashboardPreferences, error
 	return normalized, nil
 }
 
+// savePricesResponse serves PUT /prices in two shapes. Without "op" it keeps
+// the original whole-book replacement ({prices, sync_settings?, expected_revision?})
+// guarded by the book revision. With "op" it performs one single-entry
+// operation that is checked against that entry alone, so pages editing
+// different models never conflict:
+//
+//	op=set       {model, price, expected_entry_version}            store one price
+//	op=delete    {model, expected_entry_version}                   delete one price
+//	op=settings  {sync_settings, expected_settings_version}        save matching settings
+//
+// expected_entry_version is the version GET /prices reported for the model;
+// "" states that the model did not exist. Every shape requires X-Store-Epoch.
 func (r *pluginRuntime) savePricesResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	contentType, _, err := mime.ParseMediaType(request.Headers.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(contentType, "application/json") {
@@ -917,9 +1073,46 @@ func (r *pluginRuntime) savePricesResponse(request pluginapi.ManagementRequest) 
 		Prices           map[string]store.ModelPrice `json:"prices"`
 		SyncSettings     *store.PriceSyncSettings    `json:"sync_settings,omitempty"`
 		ExpectedRevision *uint64                     `json:"expected_revision,omitempty"`
+		Op               string                      `json:"op,omitempty"`
+		Model            string                      `json:"model,omitempty"`
+		Price            *store.ModelPrice           `json:"price,omitempty"`
+		// ExpectedEntryVersion is a pointer so that an explicit "" (the model
+		// did not exist) is told apart from a missing field.
+		ExpectedEntryVersion    *string `json:"expected_entry_version,omitempty"`
+		ExpectedSettingsVersion string  `json:"expected_settings_version,omitempty"`
 	}
-	if err := decodeStrictJSON(request.Body, &input); err != nil || input.Prices == nil {
+	if err := decodeStrictJSON(request.Body, &input); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+	}
+	singleEntry := input.Model != "" || input.Price != nil || input.ExpectedEntryVersion != nil || input.ExpectedSettingsVersion != ""
+	switch input.Op {
+	case "":
+		if input.Prices == nil || singleEntry {
+			return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+		}
+	case "set":
+		if input.Prices != nil || input.SyncSettings != nil || input.ExpectedRevision != nil || input.Model == "" || input.Price == nil || input.ExpectedEntryVersion == nil || input.ExpectedSettingsVersion != "" {
+			return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+		}
+	case "delete":
+		if input.Prices != nil || input.SyncSettings != nil || input.ExpectedRevision != nil || input.Model == "" || input.Price != nil || input.ExpectedEntryVersion == nil || input.ExpectedSettingsVersion != "" {
+			return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+		}
+	case "settings":
+		if input.Prices != nil || input.SyncSettings == nil || input.ExpectedRevision != nil || input.Model != "" || input.Price != nil || input.ExpectedEntryVersion != nil || input.ExpectedSettingsVersion == "" {
+			return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+		}
+	default:
+		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model prices JSON"}), nil
+	}
+	// A model name made of blanks only names no model; it is refused here, before
+	// anything is looked up, exactly as the store refuses it.
+	if (input.Op == "set" || input.Op == "delete") && strings.TrimSpace(input.Model) == "" {
+		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "model price name must not be empty"}), nil
+	}
+	epoch, err := storeEpochFromRequest(request)
+	if err != nil {
+		return errorResponse(err), nil
 	}
 	r.mu.RLock()
 	st := r.store
@@ -927,19 +1120,37 @@ func (r *pluginRuntime) savePricesResponse(request pluginapi.ManagementRequest) 
 	if st == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	expectedRevision := input.ExpectedRevision
-	if expectedRevision == nil {
-		// Omitted revisions permit initial creation, never an unchecked overwrite.
-		zero := uint64(0)
-		expectedRevision = &zero
+	var priceBook store.ModelPricesResponse
+	switch input.Op {
+	case "set":
+		priceBook, err = st.SetModelPrice(input.Model, input.Price, *input.ExpectedEntryVersion, epoch)
+	case "delete":
+		priceBook, err = st.SetModelPrice(input.Model, nil, *input.ExpectedEntryVersion, epoch)
+	case "settings":
+		priceBook, err = st.SavePriceSyncSettings(*input.SyncSettings, input.ExpectedSettingsVersion, epoch)
+	default:
+		expectedRevision := input.ExpectedRevision
+		if expectedRevision == nil {
+			// Omitted revisions permit initial creation, never an unchecked overwrite.
+			zero := uint64(0)
+			expectedRevision = &zero
+		}
+		priceBook, err = st.SavePriceBookWithRevision(input.Prices, input.SyncSettings, expectedRevision, epoch)
 	}
-	priceBook, err := st.SavePriceBookWithRevision(input.Prices, input.SyncSettings, expectedRevision)
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
-	return jsonResponse(http.StatusOK, priceBook), nil
+	response := jsonResponse(http.StatusOK, priceBook)
+	response.Headers.Set(StoreEpochHeader, priceBook.StoreEpoch)
+	return response, nil
 }
 
+// syncPricesResponse serves POST /prices/sync in two shapes. Without "op" it
+// runs the batch models.dev synchronization for "models" with the persisted
+// matching settings. With "op":"restore" it restores one model's reference
+// price in a single commit: nothing is deleted up front, the catalog is
+// fetched first, and an unmatched model leaves the stored price untouched.
+// Both shapes require X-Store-Epoch.
 func (r *pluginRuntime) syncPricesResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	contentType, _, err := mime.ParseMediaType(request.Headers.Get("Content-Type"))
 	if err != nil || !strings.EqualFold(contentType, "application/json") {
@@ -949,9 +1160,14 @@ func (r *pluginRuntime) syncPricesResponse(request pluginapi.ManagementRequest) 
 		return jsonResponse(http.StatusRequestEntityTooLarge, map[string]any{"error": "model price synchronization JSON is too large"}), nil
 	}
 	var input struct {
-		Source       string                   `json:"source"`
-		Models       []string                 `json:"models"`
-		SyncSettings *store.PriceSyncSettings `json:"sync_settings,omitempty"`
+		Source string   `json:"source"`
+		Models []string `json:"models"`
+		Op     string   `json:"op,omitempty"`
+		Model  string   `json:"model,omitempty"`
+		// ExpectedEntryVersion is a pointer so that an explicit "" (the model
+		// had no price) is told apart from a missing field.
+		ExpectedEntryVersion    *string `json:"expected_entry_version,omitempty"`
+		ExpectedSettingsVersion string  `json:"expected_settings_version,omitempty"`
 	}
 	if err := decodeStrictJSON(request.Body, &input); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model price synchronization JSON"}), nil
@@ -959,11 +1175,33 @@ func (r *pluginRuntime) syncPricesResponse(request pluginapi.ManagementRequest) 
 	if input.Source != "" && input.Source != store.PriceSourceModelsDev {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": `source must be "models.dev"`}), nil
 	}
-	priceBook, err := r.syncModelsDev(input.SyncSettings, input.Models)
-	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+	restore := input.Op == "restore"
+	if !restore && (input.Op != "" || input.Model != "" || input.ExpectedEntryVersion != nil || input.ExpectedSettingsVersion != "") {
+		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model price synchronization JSON"}), nil
 	}
-	return jsonResponse(http.StatusOK, priceBook), nil
+	if restore && (len(input.Models) != 0 || input.Model == "" || input.ExpectedEntryVersion == nil || input.ExpectedSettingsVersion == "") {
+		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "invalid model price synchronization JSON"}), nil
+	}
+	// A model name made of blanks only names no model: nothing is looked up in the catalog for it.
+	if restore && strings.TrimSpace(input.Model) == "" {
+		return jsonResponse(http.StatusBadRequest, map[string]any{"error": "model price name must not be empty"}), nil
+	}
+	epoch, err := storeEpochFromRequest(request)
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	var priceBook store.ModelPricesResponse
+	if restore {
+		priceBook, err = r.restoreModelReferencePrice(epoch, input.Model, *input.ExpectedEntryVersion, input.ExpectedSettingsVersion)
+	} else {
+		priceBook, err = r.syncModelsDev(epoch, input.Models)
+	}
+	if err != nil {
+		return errorResponse(err), nil
+	}
+	response := jsonResponse(http.StatusOK, priceBook)
+	response.Headers.Set(StoreEpochHeader, priceBook.StoreEpoch)
+	return response, nil
 }
 
 func decodeStrictJSON(raw []byte, target any) error {
@@ -1002,10 +1240,10 @@ func (r *pluginRuntime) backupResponse() (pluginapi.ManagementResponse, error) {
 	}
 	data, err := store.Backup()
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]any{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	filename := "tokens-statistic-" + nowUTC().UTC().Format("20060102-150405") + ".db"
-	return pluginapi.ManagementResponse{
+	return r.stampStoreEpoch(pluginapi.ManagementResponse{
 		StatusCode: http.StatusOK,
 		Headers: http.Header{
 			"Content-Type":           []string{"application/octet-stream"},
@@ -1014,7 +1252,7 @@ func (r *pluginRuntime) backupResponse() (pluginapi.ManagementResponse, error) {
 			"X-Content-Type-Options": []string{"nosniff"},
 		},
 		Body: data,
-	}, nil
+	}), nil
 }
 
 func (r *pluginRuntime) restoreResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
@@ -1034,6 +1272,10 @@ func (r *pluginRuntime) restoreResponse(request pluginapi.ManagementRequest) (pl
 	if len(request.Body) > store.MaxDatabaseBackupBytes {
 		return jsonResponse(http.StatusRequestEntityTooLarge, map[string]any{"error": "backup body is too large"}), nil
 	}
+	epoch, err := storeEpochFromRequest(request)
+	if err != nil {
+		return errorResponse(err), nil
+	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	r.mu.Lock()
@@ -1042,7 +1284,7 @@ func (r *pluginRuntime) restoreResponse(request pluginapi.ManagementRequest) (pl
 	if store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	if err := store.RestoreBackup(request.Body); err != nil {
+	if err := store.RestoreBackup(request.Body, epoch); err != nil {
 		status := errs.HTTPStatus(err)
 		message := err.Error()
 		if status >= 500 {
@@ -1051,17 +1293,26 @@ func (r *pluginRuntime) restoreResponse(request pluginapi.ManagementRequest) (pl
 			fmt.Fprintf(os.Stderr, "tokens-statistic: restore backup failed: %v\n", err)
 			message = "restore backup failed"
 		}
-		return jsonResponse(status, map[string]any{"error": message}), nil
+		body := map[string]any{"error": message}
+		if code := errs.Code(err); code != "" {
+			body["code"] = code
+		}
+		return jsonResponse(status, body), nil
 	}
 	generation, generations := store.APIKeyCryptoState()
 	if r.store == store {
 		r.apiKeyGeneration = generation
 		r.apiKeyGenerations = generations
 	}
-	return jsonResponse(http.StatusOK, map[string]any{
+	// The restored database is a new instance: report its epoch so the page
+	// that restored it can continue writing without a round trip.
+	response := jsonResponse(http.StatusOK, map[string]any{
 		"restored":    true,
 		"restored_at": nowUTC(),
-	}), nil
+		"store_epoch": store.StoreEpoch(),
+	})
+	response.Headers.Set(StoreEpochHeader, store.StoreEpoch())
+	return response, nil
 }
 
 func (r *pluginRuntime) resetResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
@@ -1078,6 +1329,10 @@ func (r *pluginRuntime) resetResponse(request pluginapi.ManagementRequest) (plug
 	if err := json.Unmarshal(request.Body, &confirmation); err != nil || confirmation.Confirm != "reset" {
 		return jsonResponse(http.StatusBadRequest, map[string]any{"error": `body must be {"confirm":"reset"}`}), nil
 	}
+	epoch, err := storeEpochFromRequest(request)
+	if err != nil {
+		return errorResponse(err), nil
+	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	r.mu.Lock()
@@ -1086,18 +1341,23 @@ func (r *pluginRuntime) resetResponse(request pluginapi.ManagementRequest) (plug
 	if store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]any{"error": "storage is not initialized"}), nil
 	}
-	if err := store.Reset(); err != nil {
-		return jsonResponse(http.StatusInternalServerError, map[string]any{"error": err.Error()}), nil
+	if err := store.Reset(epoch); err != nil {
+		return errorResponse(err), nil
 	}
 	generation, generations := store.APIKeyCryptoState()
 	if r.store == store {
 		r.apiKeyGeneration = generation
 		r.apiKeyGenerations = generations
 	}
-	return jsonResponse(http.StatusOK, map[string]any{
-		"reset":    true,
-		"reset_at": nowUTC(),
-	}), nil
+	// The cleared database is a new instance; report its epoch so the page
+	// that reset it can continue writing without a round trip.
+	response := jsonResponse(http.StatusOK, map[string]any{
+		"reset":       true,
+		"reset_at":    nowUTC(),
+		"store_epoch": store.StoreEpoch(),
+	})
+	response.Headers.Set(StoreEpochHeader, store.StoreEpoch())
+	return response, nil
 }
 
 func pluginIDFromResourceBase(base string) (string, error) {

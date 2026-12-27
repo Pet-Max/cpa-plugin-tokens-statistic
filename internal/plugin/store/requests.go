@@ -38,9 +38,15 @@ func (s *Store) QueryRequestPageByFilter(queryRange Range, offset, limit int, mo
 }
 
 func (s *Store) QueryRequestPageWithOptions(queryRange Range, offset, limit int, model string, filter Filter, resultFilter string, opts QueryOptions) (RequestPage, error) {
+	return s.QueryRequestPageWithModelKind(queryRange, offset, limit, model, ModelKind(""), filter, resultFilter, opts)
+}
+
+// QueryRequestPageWithModelKind filters the page by the table's model under
+// an explicit kind (see ModelKind), next to the dashboard-wide filter.
+func (s *Store) QueryRequestPageWithModelKind(queryRange Range, offset, limit int, model string, modelKind ModelKind, filter Filter, resultFilter string, opts QueryOptions) (RequestPage, error) {
 	scope := opts.normalizedScope()
 	result, err := requestStore(s, func(resp chan requestQueryResult) any {
-		return requestQueryCommand{queryRange: queryRange, offset: offset, limit: limit, model: model, filter: filter, result: resultFilter, scope: scope, resp: resp}
+		return requestQueryCommand{queryRange: queryRange, offset: offset, limit: limit, model: model, modelKind: modelKind, filter: filter, result: resultFilter, scope: scope, resp: resp}
 	})
 	if err != nil {
 		return RequestPage{}, err
@@ -48,7 +54,7 @@ func (s *Store) QueryRequestPageWithOptions(queryRange Range, offset, limit int,
 	return result.page, result.err
 }
 
-func (a *storeActor) queryRequestsWithScope(queryRange Range, offset, limit int, model string, filter Filter, resultFilter, scope string, now time.Time) (RequestPage, error) {
+func (a *storeActor) queryRequestsWithScope(queryRange Range, offset, limit int, model string, modelKind ModelKind, filter Filter, resultFilter, scope string, now time.Time) (RequestPage, error) {
 	if err := queryRange.validate(); err != nil {
 		return RequestPage{}, errs.WithStatus(400, "%v", err)
 	}
@@ -81,7 +87,7 @@ func (a *storeActor) queryRequestsWithScope(queryRange Range, offset, limit int,
 		Limit:             limit,
 		Items:             make([]RequestDetail, 0, limit),
 	}
-	unfiltered := scope == ScopeAll && model == "" && resultFilter == "" && filter == (Filter{})
+	unfiltered := scope == ScopeAll && model == "" && modelKind == "" && resultFilter == "" && filter == (Filter{})
 	err = a.db.View(func(tx *bolt.Tx) error {
 		requests := tx.Bucket(requestsBucket)
 		if requests == nil {
@@ -120,7 +126,7 @@ func (a *storeActor) queryRequestsWithScope(queryRange Range, offset, limit int,
 				continue
 			}
 			item.Dimensions = SanitizeDimensionsSource(item.Dimensions)
-			if model != "" && !ModelFilterMatches(model, item.Model) {
+			if (model != "" || modelKind != "") && !modelKind.matches(model, item.Model) {
 				continue
 			}
 			if !filter.matches(item.Dimensions) {

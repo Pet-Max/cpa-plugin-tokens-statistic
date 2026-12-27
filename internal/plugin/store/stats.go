@@ -82,6 +82,19 @@ func (s *Store) QueryGroupsWithOptions(queryRange Range, filter Filter, spec Gro
 	return result.groups, result.err
 }
 
+// QueryEmptyGroupsWithOptions returns an empty group page populated with the
+// actor's live metadata (including PriceBookRevision) when combined filters are
+// disjoint, avoiding a full cost scan while keeping revision checks aligned.
+func (s *Store) QueryEmptyGroupsWithOptions(queryRange Range, opts QueryOptions) (GroupStatsPage, error) {
+	result, err := requestStore(s, func(resp chan queryResult) any {
+		return queryCommand{queryRange: queryRange, emptyResult: true, scope: opts.normalizedScope(), tzName: opts.TZName, tzMinutes: opts.TZMinutes, location: opts.Location, mode: statsQueryGroups, resp: resp}
+	})
+	if err != nil {
+		return GroupStatsPage{}, err
+	}
+	return result.groups, result.err
+}
+
 // QueryGroupsWithCosts uses a shared actor snapshot and a pinned read transaction
 // so records, prices, restore and retention changes cannot split a response.
 func (s *Store) QueryGroupsWithCosts(queryRange Range, filter Filter, spec GroupSpec, opts QueryOptions) (GroupStatsPage, error) {

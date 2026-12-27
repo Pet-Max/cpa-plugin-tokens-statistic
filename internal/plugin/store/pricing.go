@@ -1,6 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -132,6 +135,51 @@ type ModelPricesResponse struct {
 	SyncSettings  PriceSyncSettings     `json:"sync_settings"`
 	LastSync      *PriceSyncMetadata    `json:"last_sync,omitempty"`
 	SavedAt       *time.Time            `json:"saved_at,omitempty"`
+	// StoreEpoch identifies the database instance this book was read from.
+	// Every write must echo it, so a page that was opened before a restore,
+	// reset, or reopen cannot write into the database that replaced it.
+	StoreEpoch string `json:"store_epoch"`
+	// EntryVersions maps each model to the opaque version of its own entry.
+	// A single-entry write echoes the version it edited, so concurrent edits
+	// of different models never conflict while edits of the same model do.
+	// An absent model has version "".
+	EntryVersions map[string]string `json:"entry_versions"`
+	// SettingsVersion is the version of the price matching settings, echoed by
+	// settings writes and by reference-price restores that matched with them.
+	SettingsVersion string `json:"settings_version"`
+	// EntryLimit and OverEntryLimit tell the dashboard when a pre-limit
+	// persisted book exceeds the limit, so growth can stay blocked while the
+	// user removes entries.
+	EntryLimit     int  `json:"entry_limit"`
+	OverEntryLimit bool `json:"over_entry_limit"`
+}
+
+// PriceEntryVersion derives an opaque version from a price entry's effective
+// content: rates, context, service, and speed tiers, accounting mode, and
+// provenance. The last-updated timestamp is left out on purpose, because a
+// whole-book save refreshes it for entries the writer did not touch. The
+// version therefore changes only when this entry really changes.
+func PriceEntryVersion(price ModelPrice) string {
+	price.UpdatedAt = time.Time{}
+	return contentVersion(price)
+}
+
+// PriceSyncSettingsVersion is PriceEntryVersion for normalized price matching
+// settings (provider priority, ignored suffixes, and model mappings), which
+// take part in every price lookup.
+func PriceSyncSettingsVersion(settings PriceSyncSettings) string {
+	return contentVersion(settings)
+}
+
+func contentVersion(value any) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		// ModelPrice and PriceSyncSettings only hold JSON-safe types; keep the
+		// result deterministic and distinct from any real version anyway.
+		return "invalid:" + err.Error()
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:8])
 }
 
 func DefaultPriceSyncSettings() PriceSyncSettings {
@@ -261,8 +309,24 @@ func (p ServiceTierPrice) tokenRates() TokenRates {
 	}
 }
 
+// NormalizeModelPrices validates a price book supplied by a caller whose final
+// size is known up front, so the entry limit applies to the input itself.
 func NormalizeModelPrices(input map[string]ModelPrice) (map[string]ModelPrice, error) {
-	if len(input) > MaxModelPriceEntries {
+	return normalizeModelPrices(input, true)
+}
+
+// normalizeModelPricesUnbounded validates every entry without a total-count
+// limit. It is for books whose final size is only known after they are merged
+// into the live one (synchronization, whole-book replacement) and for books
+// read back from disk that were written before the merge result was checked.
+// Callers that write must still pass the merged book through
+// checkPriceBookCapacity.
+func normalizeModelPricesUnbounded(input map[string]ModelPrice) (map[string]ModelPrice, error) {
+	return normalizeModelPrices(input, false)
+}
+
+func normalizeModelPrices(input map[string]ModelPrice, enforceLimit bool) (map[string]ModelPrice, error) {
+	if enforceLimit && len(input) > MaxModelPriceEntries {
 		return nil, fmt.Errorf("model prices must contain at most %d entries", MaxModelPriceEntries)
 	}
 	result := make(map[string]ModelPrice, len(input))

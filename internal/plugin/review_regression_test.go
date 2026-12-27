@@ -69,7 +69,7 @@ func TestExportMatchesIndependentTableFiltersAndPriceSources(t *testing.T) {
 	if _, err := s.SavePriceBook(map[string]store.ModelPrice{"zz-known": {Input: 1, Output: 2, Source: store.PriceSourceManual}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ApplyModelPriceSync(map[string]store.ModelPrice{"aa-parent": {Input: 1, Output: 2, Source: store.PriceSourceModelsDev}}, store.DefaultPriceSyncSettings(), store.PriceSyncMetadata{}, 1); err != nil {
+	if _, err := s.ApplyModelPriceSync(map[string]store.ModelPrice{"aa-parent": {Input: 1, Output: 2, Source: store.PriceSourceModelsDev}}, store.DefaultPriceSyncSettings(), store.PriceSyncMetadata{}, 1, s.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	one := uint64(100)

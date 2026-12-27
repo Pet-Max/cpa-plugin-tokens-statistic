@@ -83,10 +83,10 @@ func TestDisplayTotalsAcrossQueriesScopesAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Reset(); err != nil {
+	if err := s.Reset(s.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RestoreBackup(backup); err != nil {
+	if err := s.RestoreBackup(backup, s.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	check()

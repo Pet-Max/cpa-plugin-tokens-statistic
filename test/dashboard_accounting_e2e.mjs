@@ -232,15 +232,20 @@ try {
     throw new Error(`exportPNG missing axis labels/ticks: ${JSON.stringify(pngTexts)}`);
   }
 
-  // 4. Edit gpt-5 in Pricing Modal and verify PUT /prices preserves speed_tiers + extended rates.
+  // 4. Edit gpt-5 in Pricing Modal and verify the single-entry PUT /prices (one model, checked against the
+  //    version of the entry the form was opened on) preserves speed_tiers + extended rates.
   await page.locator('#pricingButton').click();
   await page.locator('#priceList .price-edit-link').first().click();
   await page.locator('#priceEditInput').fill('2.5');
   await page.locator('#priceEditSave').click();
   await page.waitForFunction(() => !document.getElementById('priceEditDialog').open);
-  const putBody = capture.putPrices[0]?.prices?.[MODEL];
+  const put = capture.putPrices[0];
+  const putBody = put?.op === 'set' && put?.model === MODEL ? put.price : undefined;
   if (!putBody || putBody.input !== 2.5 || putBody.cache_creation_1h !== 2.0 || putBody.speed_tiers?.fast?.reasoning !== 36 || putBody.context_tiers?.[0]?.reasoning !== 22) {
-    throw new Error(`PUT /prices stripped speed_tiers or extended rates: ${JSON.stringify(putBody)}`);
+    throw new Error(`PUT /prices stripped speed_tiers or extended rates: ${JSON.stringify(put)}`);
+  }
+  if (typeof put.expected_entry_version !== 'string' || put.prices !== undefined || put.sync_settings !== undefined) {
+    throw new Error(`PUT /prices must write one entry with its expected version, not the whole book: ${JSON.stringify(put)}`);
   }
   await page.locator('#cancelPricing').click();
 

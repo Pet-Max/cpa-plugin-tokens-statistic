@@ -42,6 +42,7 @@ func TestAPIKeyLabelResourceValidationAndPersistence(t *testing.T) {
 	call := func(method string, body []byte, authorized bool) pluginapi.ManagementResponse {
 		t.Helper()
 		headers := http.Header{"Content-Type": []string{"application/json"}}
+		headers.Set(StoreEpochHeader, st.StoreEpoch())
 		raw, _ := json.Marshal(pluginapi.ManagementRequest{Method: method, Path: runtime.routes.apiKeyLabelsPath, Headers: headers, Body: body})
 		response, callErr := runtime.handleManagement(raw)
 		if callErr != nil {
@@ -81,6 +82,7 @@ func TestAPIKeyLabelResourceValidationAndPersistence(t *testing.T) {
 	}
 	getHeaders := http.Header{}
 	getHeaders.Set("X-API-Key-Label", `{"ref":"`+ref+`","label":"GET client"}`)
+	getHeaders.Set(StoreEpochHeader, st.StoreEpoch())
 	getRaw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodGet, Path: runtime.routes.apiKeyLabelsPath, Headers: getHeaders})
 	getResponse, getErr := runtime.handleManagement(getRaw)
 	if getErr != nil || getResponse.StatusCode != http.StatusOK {

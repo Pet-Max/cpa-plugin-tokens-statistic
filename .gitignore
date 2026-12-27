@@ -6,12 +6,16 @@ dist/
 /*.h
 /*.a
 /*.lib
+/*.exp
 /*.def
 /*.pdb
 *.exe
 /abi-smoke
 /abi-smoke.exe
+/a.out
+/cpa-plugin-tokens-statistic
 /*.zip
+/checksums.txt
 
 # Runtime data
 *.db
@@ -68,9 +72,13 @@ pnpm-debug.log*
 # Preview screenshots / local recordings / test reports
 design-preview/
 playwright-report/
+blob-report/
+playwright/.cache/
 test-results/
 test-shots/
+/*.png
 *.mp4
+*.webm
 
 # Patch leftovers
 *.orig
@@ -97,6 +105,13 @@ config.local.yml
 .DS_Store
 Thumbs.db
 Desktop.ini
+._*
 
-# Local-only release notes (maintained offline, not published)
+# Local maintenance documents (including root-level copies)
+/AGENTS.md
+/DESIGN.md
+/SPEC.md
 /CHANGELOG.md
+/docs/DESIGN.md
+/docs/SPEC.md
+/docs/CHANGELOG.md

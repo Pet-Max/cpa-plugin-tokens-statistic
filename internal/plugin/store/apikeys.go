@@ -28,9 +28,13 @@ func (s *Store) APIKeyLabels() (map[string]string, error) {
 	return result.labels, result.err
 }
 
-func (s *Store) SetAPIKeyLabel(hash, label string) error {
+// SetAPIKeyLabel stores or clears (label == "") one API key label.
+// expectedEpoch must be the epoch the caller read the labels under, so a
+// label saved from a page that predates a restore or reset cannot land in the
+// database that replaced it.
+func (s *Store) SetAPIKeyLabel(hash, label, expectedEpoch string) error {
 	err, sendErr := requestStore(s, func(resp chan error) any {
-		return labelSetCommand{hash: hash, label: label, resp: resp}
+		return labelSetCommand{hash: hash, label: label, expectedEpoch: expectedEpoch, resp: resp}
 	})
 	if sendErr != nil {
 		return sendErr
@@ -324,7 +328,9 @@ func (a *storeActor) setAPIKeyLabel(ref, label string) error {
 		delete(candidate, ref)
 	} else {
 		if !a.hasRetainedAPIKeyRef(ref) {
-			return errs.WithStatus(404, "api key ref is not present in retained data")
+			// The code lets the dashboard tell this business 404 apart from the
+			// host's "plugin route not found", which does end the session.
+			return errs.WithCode(404, "api_key_label_not_found", "api key ref is not present in retained data")
 		}
 		if len(candidate) >= maxAPIKeyLabels {
 			if _, replacing := candidate[ref]; !replacing {

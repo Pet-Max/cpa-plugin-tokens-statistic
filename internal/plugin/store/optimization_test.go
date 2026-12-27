@@ -199,7 +199,7 @@ func TestInitializePrunesOrphanLabelsForExpiredDataButRejectsCorruptOrphanLabels
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetAPIKeyLabel(expiredRef, "old key"); err != nil {
+		if err := st.SetAPIKeyLabel(expiredRef, "old key", st.StoreEpoch()); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.Close(); err != nil {
@@ -304,7 +304,7 @@ func TestInitializePrunesOrphanLabelsForExpiredDataButRejectsCorruptOrphanLabels
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.SetAPIKeyLabel(expiredRef, "expired key"); err != nil {
+		if err := st.SetAPIKeyLabel(expiredRef, "expired key", st.StoreEpoch()); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.Close(); err != nil {
@@ -419,10 +419,10 @@ func TestHourlyPruneReconcilesActiveAndExpiredAPIKeysAndInvalidatesCostGeneratio
 			t.Fatal(err)
 		}
 	}
-	if err := st.SetAPIKeyLabel(activeRef, "Active"); err != nil {
+	if err := st.SetAPIKeyLabel(activeRef, "Active", st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetAPIKeyLabel(expiredRef, "Retired"); err != nil {
+	if err := st.SetAPIKeyLabel(expiredRef, "Retired", st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.SaveModelPrices(map[string]ModelPrice{"m": {Input: 1000}}); err != nil {

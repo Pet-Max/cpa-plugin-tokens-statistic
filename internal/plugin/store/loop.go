@@ -152,6 +152,24 @@ func (s *Store) run(actor *storeActor) {
 						return false
 					}
 				}
+				if item.emptyResult && item.mode == statsQueryGroups {
+					if err := item.queryRange.validate(); err != nil {
+						item.resp <- queryResult{err: errs.WithStatus(400, "%v", err)}
+						return false
+					}
+					item.resp <- actor.groupQueryResult(GroupStatsPage{
+						SchemaVersion:     2,
+						GeneratedAt:       now,
+						Range:             item.queryRange.Name,
+						Scope:             opts.Scope,
+						PriceBookRevision: actor.priceRevision,
+						HighWater:         actor.nextRequestSeq,
+						DataGeneration:    actor.costGeneration,
+						Items:             []GroupStats{},
+						Total:             0,
+					}, item, now)
+					return false
+				}
 				if requiresExactStats(item.queryRange) {
 					if err := actor.flush(now); err != nil {
 						actor.lastFlushErr = err
@@ -263,16 +281,24 @@ func (s *Store) run(actor *storeActor) {
 					item.resp <- requestQueryResult{err: err}
 					return false
 				}
-				page, err := actor.queryRequestsWithScope(item.queryRange, item.offset, item.limit, item.model, item.filter, item.result, item.scope, now)
+				page, err := actor.queryRequestsWithScope(item.queryRange, item.offset, item.limit, item.model, item.modelKind, item.filter, item.result, item.scope, now)
 				item.resp <- requestQueryResult{page: page, err: err}
 			case preferencesQueryCommand:
 				item.resp <- preferencesResult{preferences: cloneDashboardPreferences(actor.dashboardPreferences)}
 			case savePreferencesCommand:
+				if err := actor.checkStoreEpoch(item.expectedEpoch); err != nil {
+					item.resp <- preferencesResult{err: err}
+					return false
+				}
 				preferences, err := actor.saveDashboardPreferences(item.preferences)
 				item.resp <- preferencesResult{preferences: preferences, err: err}
 			case labelQueryCommand:
 				item.resp <- labelQueryResult{labels: cloneStringMap(actor.apiKeyLabels)}
 			case labelSetCommand:
+				if err := actor.checkStoreEpoch(item.expectedEpoch); err != nil {
+					item.resp <- err
+					return false
+				}
 				item.resp <- actor.setAPIKeyLabel(item.hash, item.label)
 			case apiKeyResolveCommand:
 				ref, err := actor.resolveAPIKeyHash(item.hash)
@@ -280,10 +306,19 @@ func (s *Store) run(actor *storeActor) {
 			case priceQueryCommand:
 				item.resp <- priceQueryResult{response: actor.priceBookResponse()}
 			case savePricesCommand:
-				response, err := actor.saveModelPrices(item.prices, item.settings, item.expectedRevision)
+				response, err := actor.saveModelPrices(item.prices, item.settings, item.expectedRevision, item.expectedEpoch)
 				item.resp <- priceQueryResult{response: response, err: err}
 			case syncPricesCommand:
-				response, err := actor.applyModelPriceSync(item.prices, item.settings, item.metadata, item.expectedRevision)
+				response, err := actor.applyModelPriceSync(item.prices, item.settings, item.metadata, item.expectedRevision, item.expectedEpoch)
+				item.resp <- priceQueryResult{response: response, err: err}
+			case priceEntryCommand:
+				response, err := actor.setModelPrice(item.model, item.price, item.expectedVersion, item.expectedEpoch)
+				item.resp <- priceQueryResult{response: response, err: err}
+			case priceSettingsCommand:
+				response, err := actor.savePriceSyncSettings(item.settings, item.expectedVersion, item.expectedEpoch)
+				item.resp <- priceQueryResult{response: response, err: err}
+			case priceRestoreCommand:
+				response, err := actor.restoreModelReferencePrice(item.model, item.price, item.expectedVersion, item.expectedSettingsVersion, item.expectedEpoch)
 				item.resp <- priceQueryResult{response: response, err: err}
 			case observedModelsCommand:
 				if err := actor.flush(item.now); err != nil {
@@ -323,12 +358,21 @@ func (s *Store) run(actor *storeActor) {
 					Scope:         item.scope,
 				}}
 			case resetCommand:
+				if err := actor.checkStoreEpoch(item.expectedEpoch); err != nil {
+					item.resp <- resetResult{err: err}
+					return false
+				}
 				if err := actor.retryFailedFlush(time.Now().UTC()); err != nil {
 					item.resp <- resetResult{err: err}
 					return false
 				}
 				err := actor.reset()
-				item.resp <- resetResult{generation: actor.activeGeneration, generations: cloneAPIKeyGenerations(actor.generations), err: err}
+				// A new instance identifier retires every page, queue, and
+				// in-flight write that was prepared against the cleared data.
+				if err == nil {
+					actor.rotateStoreEpoch()
+				}
+				item.resp <- resetResult{generation: actor.activeGeneration, generations: cloneAPIKeyGenerations(actor.generations), epoch: actor.storeEpoch, err: err}
 			case configCommand:
 				if err := actor.retryFailedFlush(time.Now().UTC()); err != nil {
 					item.resp <- configResult{err: err}
@@ -357,8 +401,8 @@ func (s *Store) run(actor *storeActor) {
 				}
 				item.resp <- backupResult{data: buffer.buf}
 			case restoreCommand:
-				db, err := actor.restoreBackup(item.backup)
-				item.resp <- restoreResult{db: db, generation: actor.activeGeneration, generations: cloneAPIKeyGenerations(actor.generations), err: err}
+				db, err := actor.restoreBackup(item.backup, item.expectedEpoch)
+				item.resp <- restoreResult{db: db, generation: actor.activeGeneration, generations: cloneAPIKeyGenerations(actor.generations), epoch: actor.storeEpoch, err: err}
 			case closeCommand:
 				flushErr := actor.flush(time.Now().UTC())
 				closeErr := actor.db.Close()
@@ -453,6 +497,21 @@ func (a *storeActor) respondWith(command any, err error) {
 		default:
 		}
 	case syncPricesCommand:
+		select {
+		case item.resp <- priceQueryResult{err: err}:
+		default:
+		}
+	case priceEntryCommand:
+		select {
+		case item.resp <- priceQueryResult{err: err}:
+		default:
+		}
+	case priceSettingsCommand:
+		select {
+		case item.resp <- priceQueryResult{err: err}:
+		default:
+		}
+	case priceRestoreCommand:
 		select {
 		case item.resp <- priceQueryResult{err: err}:
 		default:

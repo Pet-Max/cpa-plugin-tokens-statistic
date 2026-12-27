@@ -109,48 +109,67 @@ type modelsDevMatchResult struct {
 	Unmatched int
 }
 
-func (r *pluginRuntime) syncModelsDev(settings *store.PriceSyncSettings, sourceModels []string) (store.ModelPricesResponse, error) {
+// beginPriceSync claims the batch synchronization slot so two batch runs
+// cannot fetch the catalog and race each other. The returned function releases it.
+func (r *pluginRuntime) beginPriceSync() (func(), error) {
 	r.priceSyncMu.Lock()
 	if r.priceSyncing {
 		r.priceSyncMu.Unlock()
-		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusConflict, "model price synchronization is already running")
+		return nil, errs.WithStatus(http.StatusConflict, "model price synchronization is already running")
 	}
 	r.priceSyncing = true
 	r.priceSyncMu.Unlock()
-	defer func() {
+	return func() {
 		r.priceSyncMu.Lock()
 		r.priceSyncing = false
 		r.priceSyncMu.Unlock()
-	}()
+	}, nil
+}
 
+// currentPriceContext returns the store and the catalog fetcher to use, or an error.
+func (r *pluginRuntime) currentPriceContext() (*store.Store, *modelsDevFetcher, error) {
 	r.mu.RLock()
 	st := r.store
 	fetcher := r.modelsDevFetcher
 	r.mu.RUnlock()
 	if st == nil {
-		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusServiceUnavailable, "plugin storage is not initialized")
+		return nil, nil, errs.WithStatus(http.StatusServiceUnavailable, "plugin storage is not initialized")
+	}
+	if fetcher == nil {
+		fetcher = newModelsDevFetcher()
+	}
+	return st, fetcher, nil
+}
+
+// syncModelsDev runs the batch models.dev synchronization for sourceModels.
+// It uses only the persisted matching settings: settings typed into the form
+// but not saved must not change how any model's price is looked up. epoch must
+// be the database instance the caller read, and the merged book is committed
+// only if it is still the live one and its revision did not move meanwhile.
+func (r *pluginRuntime) syncModelsDev(epoch string, sourceModels []string) (store.ModelPricesResponse, error) {
+	release, err := r.beginPriceSync()
+	if err != nil {
+		return store.ModelPricesResponse{}, err
+	}
+	defer release()
+
+	st, fetcher, err := r.currentPriceContext()
+	if err != nil {
+		return store.ModelPricesResponse{}, err
 	}
 	priceBook, err := st.QueryPriceBook()
 	if err != nil {
 		return store.ModelPricesResponse{}, err
 	}
-	activeSettings := priceBook.SyncSettings
-	if settings != nil {
-		activeSettings, err = store.NormalizePriceSyncSettings(*settings)
-		if err != nil {
-			return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadRequest, "%v", err)
-		}
+	if priceBook.StoreEpoch != epoch {
+		return store.ModelPricesResponse{}, errStoreEpochMismatch
 	}
+	activeSettings := priceBook.SyncSettings
 	models, err := normalizeSyncModels(sourceModels)
 	if err != nil {
 		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadRequest, "%v", err)
 	}
-	if fetcher == nil {
-		fetcher = newModelsDevFetcher()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), modelsDevRequestTimeout)
-	defer cancel()
-	catalog, err := fetcher.fetch(ctx)
+	catalog, err := fetchModelsDevCatalog(fetcher)
 	if err != nil {
 		return store.ModelPricesResponse{}, publicModelsDevError(err)
 	}
@@ -166,7 +185,62 @@ func (r *pluginRuntime) syncModelsDev(settings *store.PriceSyncSettings, sourceM
 		Matched:     matched.Matched,
 		Unmatched:   matched.Unmatched,
 	}
-	return st.ApplyModelPriceSync(matched.Prices, activeSettings, metadata, priceBook.Revision)
+	return st.ApplyModelPriceSync(matched.Prices, activeSettings, metadata, priceBook.Revision, epoch)
+}
+
+// restoreModelReferencePrice replaces one model's price with its models.dev
+// reference price in a single commit. Cached entry and settings versions are
+// preflighted against expected versions before fetching the remote catalog so
+// stale callers receive a 409 conflict promptly without triggering an external
+// request or having an unmatched catalog result mask concurrency conflicts;
+// nothing is deleted up front, an unmatched model or failed fetch leaves the
+// stored price untouched, and the store commit re-verifies all versions
+// atomically. Changes to other models do not block it.
+func (r *pluginRuntime) restoreModelReferencePrice(epoch, model string, expectedEntryVersion, expectedSettingsVersion string) (store.ModelPricesResponse, error) {
+	st, fetcher, err := r.currentPriceContext()
+	if err != nil {
+		return store.ModelPricesResponse{}, err
+	}
+	priceBook, err := st.QueryPriceBook()
+	if err != nil {
+		return store.ModelPricesResponse{}, err
+	}
+	if priceBook.StoreEpoch != epoch {
+		return store.ModelPricesResponse{}, errStoreEpochMismatch
+	}
+	models, err := normalizeSyncModels([]string{model})
+	if err != nil {
+		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadRequest, "%v", err)
+	}
+	// A name made of blanks only normalizes to no model at all: nothing is looked up for it.
+	if len(models) != 1 {
+		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadRequest, "model price name must not be empty")
+	}
+	if priceBook.EntryVersions[models[0]] != expectedEntryVersion {
+		return store.ModelPricesResponse{}, store.PriceEntryConflictError(models[0])
+	}
+	if priceBook.SettingsVersion != expectedSettingsVersion {
+		return store.ModelPricesResponse{}, store.ErrSyncSettingsConflict
+	}
+	activeSettings := priceBook.SyncSettings
+	catalog, err := fetchModelsDevCatalog(fetcher)
+	if err != nil {
+		return store.ModelPricesResponse{}, publicModelsDevError(err)
+	}
+	matched, err := matchModelsDevPrices(catalog, models, activeSettings, time.Now().UTC())
+	if err != nil {
+		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadGateway, "models.dev returned an invalid price catalog")
+	}
+	if matched.Matched == 0 || len(matched.Prices) != 1 {
+		return store.ModelPricesResponse{}, errs.WithCode(http.StatusUnprocessableEntity, "reference_price_unmatched", "models.dev has no reference price for model %q; the stored price was kept", models[0])
+	}
+	return st.RestoreModelReferencePrice(models[0], matched.Prices[models[0]], expectedEntryVersion, expectedSettingsVersion, epoch)
+}
+
+func fetchModelsDevCatalog(fetcher *modelsDevFetcher) (map[string]modelsDevProvider, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelsDevRequestTimeout)
+	defer cancel()
+	return fetcher.fetch(ctx)
 }
 
 func normalizeSyncModels(input []string) ([]string, error) {

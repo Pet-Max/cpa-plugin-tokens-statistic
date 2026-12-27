@@ -11,6 +11,8 @@ const managementBase = '/v0/management/plugins/pricing-browser-test';
 const GOOD_KEY = 'pricing-browser-key';
 const MANUAL_MODEL = 'openai/gpt-test';
 const REFERENCE_MODEL = 'anthropic/claude-ref';
+// What models.dev holds for the manual model: a restore replaces the stored price with it.
+const REFERENCE_PRICE = { input: 2, output: 8, cache_read: 0.5, cache_creation: 2 };
 
 const capturedPut = [];
 const capturedSync = [];
@@ -40,6 +42,7 @@ const host = startDashboardServer({
     },
     exchangeRate: { schema_version: 1, base: 'USD', quote: 'CNY', rate: 7.5, effective_at: '2026-08-23T12:00:00.000Z', fetched_at: '2026-08-23T12:00:00.000Z', source: 'test', stale: false },
     modelsCatalog: { object: 'list', data: [{ id: MANUAL_MODEL }, { id: REFERENCE_MODEL }, { id: 'pricing-browser-model' }] },
+    referencePrices: { [MANUAL_MODEL]: REFERENCE_PRICE },
   },
   capture: { putPrices: capturedPut, postSync: capturedSync, postPreferences: [] },
   rawHandler: (request, response, url) => {
@@ -57,9 +60,7 @@ const host = startDashboardServer({
       gate.promise.then(() => {
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({
-          prices: (latestPut && latestPut.prices) || {},
-          revision: 9,
-          sync_settings: { provider_priority: [], ignored_suffixes: [], mappings: [] },
+          ...host.book(),
           last_sync: null,
         }));
       });
@@ -72,7 +73,7 @@ const host = startDashboardServer({
       return true;
     }
     if (url.pathname === `${managementBase}/stats/groups`) {
-      const priced = capturedPut.some((p) => p.prices && p.prices['pricing-browser-model']);
+      const priced = capturedPut.some((p) => p.op === 'set' && p.model === 'pricing-browser-model');
       const groups = defaultFixtures({ model: 'pricing-browser-model' }).statsGroups;
       const estimatedCost = priced
         ? { requests: 2, priced_requests: 2, unpriced_requests: 0, coverage: 'complete', input_usd: 0.5, output_usd: 0.73, cache_read_usd: 0, cache_creation_usd: 0, total_usd: 1.23 }
@@ -85,7 +86,7 @@ const host = startDashboardServer({
       return true;
     }
     if (url.pathname === `${managementBase}/costs`) {
-      const priced = capturedPut.some((p) => p.prices && p.prices['pricing-browser-model']);
+      const priced = capturedPut.some((p) => p.op === 'set' && p.model === 'pricing-browser-model');
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify(priced
         ? {
@@ -233,6 +234,36 @@ try {
   if ((await page.locator('#pricingTabList').isVisible()) || !(await page.locator('#pricingTabSync').isVisible())) {
     throw new Error('clicking Sync settings tab must reveal sync panel and hide price list');
   }
+  // Desktop #pricingTabSync must reserve >= 3px horizontal clearance inside its scroll box for the 3px focus ring while keeping inputs aligned with .pricing-tabs and avoiding horizontal overflow.
+  const syncFocusClearance = await page.evaluate(() => {
+    const body = document.querySelector('#pricingDialog .dialog-body');
+    const tab = document.getElementById('pricingTabSync');
+    const tabsRect = document.querySelector('#pricingDialog .pricing-tabs').getBoundingClientRect();
+    const tabRect = tab.getBoundingClientRect();
+    const fields = ['cliModelsKeyInput', 'providerPriority', 'ignoredSuffixes', 'syncMappings'].map((id) => {
+      const r = document.getElementById(id).getBoundingClientRect();
+      return {
+        id,
+        left: r.left,
+        distL: r.left - tabRect.left,
+        distR: tabRect.left + tab.clientWidth - r.right,
+      };
+    });
+    return {
+      tabsLeft: tabsRect.left,
+      tabOverflowX: tab.scrollWidth - tab.clientWidth,
+      bodyOverflowX: body.scrollWidth - body.clientWidth,
+      fields,
+    };
+  });
+  if (
+    syncFocusClearance.tabOverflowX > 0 ||
+    syncFocusClearance.bodyOverflowX > 0 ||
+    syncFocusClearance.fields.some((f) => f.distL < 3 || f.distR < 3) ||
+    syncFocusClearance.fields.filter((f) => f.id !== 'ignoredSuffixes').some((f) => Math.abs(f.left - syncFocusClearance.tabsLeft) > 0.5)
+  ) {
+    throw new Error(`desktop #pricingTabSync must keep >= 3px focus-ring clearance without shifting alignment or overflowing horizontally: ${JSON.stringify(syncFocusClearance)}`);
+  }
   await page.locator('#pricingTabListBtn').click();
   if (!(await page.locator('#pricingTabList').isVisible()) || (await page.locator('#pricingTabSync').isVisible())) {
     throw new Error('clicking Price list tab must restore price list panel');
@@ -326,8 +357,9 @@ try {
   }
   await page.locator('#priceSearch').fill('');
 
-  // Edit the manual entry: the dialog pre-fills persisted values, saving PUTs
-  // the whole book with the edited numbers and preserved cache prices.
+  // Edit the manual entry: the dialog pre-fills persisted values; saving writes
+  // this one entry, checked against the version it was opened on, and keeps
+  // the untouched cache prices. Nothing else of the book is sent.
   await page.locator('#priceList tr[data-model="openai/gpt-test"] .price-edit-link').click();
   await page.waitForFunction(() => document.getElementById('priceEditDialog') && document.getElementById('priceEditDialog').open);
   const prefill = await page.evaluate(() => ({
@@ -346,18 +378,19 @@ try {
   await page.locator('#priceEditSave').click();
   await page.waitForFunction(() => document.getElementById('priceRevision').textContent.indexOf('4') >= 0, undefined, { timeout: 5000 });
 
-  if (!capturedPut.length || !capturedPut[0].prices || !capturedPut[0].prices[MANUAL_MODEL]) {
-    throw new Error(`save must PUT the price book, got ${JSON.stringify(capturedPut)}`);
+  const put = capturedPut[0];
+  if (!put || put.op !== 'set' || put.model !== MANUAL_MODEL || typeof put.expected_entry_version !== 'string' || put.prices || put.sync_settings) {
+    throw new Error(`save must PUT the edited entry alone with its expected version, got ${JSON.stringify(capturedPut)}`);
   }
-  const savedEntry = capturedPut[0].prices[MANUAL_MODEL];
+  const savedEntry = put.price;
   if (savedEntry.input !== 0.9 || savedEntry.output !== 2.5) {
     throw new Error(`edited prices missing from PUT body: ${JSON.stringify(savedEntry)}`);
   }
   if (savedEntry.cache_read !== 0.25 || savedEntry.cache_creation !== 1.25) {
     throw new Error(`untouched cache prices must be preserved: ${JSON.stringify(savedEntry)}`);
   }
-  if (capturedPut[0].prices[REFERENCE_MODEL].source !== 'models.dev') {
-    throw new Error(`sibling entries must survive the save: ${JSON.stringify(Object.keys(capturedPut[0].prices))}`);
+  if (host.book().prices[REFERENCE_MODEL].source !== 'models.dev') {
+    throw new Error(`sibling entries must survive the save: ${JSON.stringify(Object.keys(host.book().prices))}`);
   }
 
   // After the save the edit dialog closes, the book reloads at the new
@@ -385,8 +418,9 @@ try {
   await page.locator('#cliModelsKeyInput').fill('catalog-browser-key');
   await page.locator('#syncPrices').click();
   await page.waitForFunction(() => document.getElementById('priceRevision').textContent.indexOf('5') >= 0, undefined, { timeout: 5000 });
-  if (!capturedSync.length || capturedSync[0].source !== 'models.dev' || !capturedSync[0].sync_settings) {
-    throw new Error(`sync must POST a models.dev request with sync settings, got ${JSON.stringify(capturedSync)}`);
+  // The batch uses the saved matching settings: the request carries neither settings nor an operation.
+  if (!capturedSync.length || capturedSync[0].source !== 'models.dev' || capturedSync[0].op !== undefined || capturedSync[0].sync_settings !== undefined) {
+    throw new Error(`sync must POST a models.dev request without form settings, got ${JSON.stringify(capturedSync)}`);
   }
   const syncTimestampCheck = await page.evaluate(() => ({
     lastSync: document.getElementById('lastSyncStatus').textContent,
@@ -407,37 +441,50 @@ try {
   await page.locator('#priceConfirmCancel').click();
   await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
 
-  // Restore must validate sync settings BEFORE deleting the custom entry via PUT.
+  // A restore uses the saved matching settings in one request: unsaved edits in
+  // the settings form — valid or not — neither block it nor travel with it.
   await page.locator('#pricingTabSyncBtn').click();
   await page.locator('#syncMappings').fill('bad-mapping-line');
   await page.locator('#pricingTabListBtn').click();
-  const putCountBeforeInvalid = capturedPut.length;
-  const syncCountBeforeInvalid = capturedSync.length;
+  const putCountBeforeDraft = capturedPut.length;
+  const syncCountBeforeDraft = capturedSync.length;
   await page.locator('#priceList tr[data-model="openai/gpt-test"] .restore-price').click();
   await page.waitForFunction(() => document.getElementById('priceConfirmDialog') && document.getElementById('priceConfirmDialog').open);
+  const restoreAnswered = page.waitForResponse((response) => new URL(response.url()).pathname === `${managementBase}/prices/sync`);
   await page.locator('#priceConfirmOk').click();
+  await restoreAnswered;
   await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
-  await page.waitForTimeout(150);
-  const invalidRestoreState = await page.evaluate(() => ({
+  await page.waitForFunction(() => document.getElementById('priceRevision').textContent.indexOf('6') >= 0, undefined, { timeout: 5000 });
+  const restoreRequest = capturedSync[capturedSync.length - 1];
+  if (capturedPut.length !== putCountBeforeDraft || capturedSync.length !== syncCountBeforeDraft + 1 || !restoreRequest || restoreRequest.op !== 'restore' || restoreRequest.model !== MANUAL_MODEL
+      || typeof restoreRequest.expected_entry_version !== 'string' || typeof restoreRequest.expected_settings_version !== 'string'
+      || restoreRequest.source !== undefined || restoreRequest.models !== undefined || restoreRequest.sync_settings !== undefined) {
+    throw new Error(`restore must be one request for the model, checked against its entry and the saved settings: ${JSON.stringify({ putDiff: capturedPut.length - putCountBeforeDraft, sync: capturedSync.slice(syncCountBeforeDraft) })}`);
+  }
+  // The reference price replaced the stored one in that single commit; no deletion went ahead of it.
+  const restoredEntry = host.book().prices[MANUAL_MODEL];
+  if (restoredEntry.source !== 'models.dev' || restoredEntry.input !== REFERENCE_PRICE.input || restoredEntry.output !== REFERENCE_PRICE.output) {
+    throw new Error(`restore must store the reference price: ${JSON.stringify(restoredEntry)}`);
+  }
+  // The unsaved draft is still in the form, and saving it fails before any write.
+  await page.locator('#pricingTabSyncBtn').click();
+  const draftAfterRestore = await page.locator('#syncMappings').inputValue();
+  if (draftAfterRestore !== 'bad-mapping-line') {
+    throw new Error(`restore must leave the unsaved settings draft alone, got ${JSON.stringify(draftAfterRestore)}`);
+  }
+  const putCountBeforeInvalid = capturedPut.length;
+  const syncCountBeforeInvalid = capturedSync.length;
+  await page.locator('#saveSyncSettings').click();
+  await page.waitForFunction(() => document.getElementById('priceError').textContent.trim().length > 0, undefined, { timeout: 5000 });
+  const invalidSettingsState = await page.evaluate(() => ({
     syncVisible: !document.getElementById('pricingTabSync').hidden,
     priceError: document.getElementById('priceError').textContent.trim(),
   }));
-  if (capturedPut.length !== putCountBeforeInvalid || capturedSync.length !== syncCountBeforeInvalid || !invalidRestoreState.syncVisible || !invalidRestoreState.priceError) {
-    throw new Error(`restore with invalid sync mappings must fail before PUT and focus Sync tab: ${JSON.stringify({ putDiff: capturedPut.length - putCountBeforeInvalid, syncDiff: capturedSync.length - syncCountBeforeInvalid, ...invalidRestoreState })}`);
+  if (capturedPut.length !== putCountBeforeInvalid || capturedSync.length !== syncCountBeforeInvalid || !invalidSettingsState.syncVisible || !invalidSettingsState.priceError) {
+    throw new Error(`saving invalid sync mappings must fail before any write and stay on the Sync tab: ${JSON.stringify({ putDiff: capturedPut.length - putCountBeforeInvalid, syncDiff: capturedSync.length - syncCountBeforeInvalid, ...invalidSettingsState })}`);
   }
   await page.locator('#syncMappings').fill('');
   await page.locator('#pricingTabListBtn').click();
-
-  const putCountBeforeRestore = capturedPut.length;
-  const syncCountBeforeRestore = capturedSync.length;
-  await page.locator('#priceList tr[data-model="openai/gpt-test"] .restore-price').click();
-  await page.waitForFunction(() => document.getElementById('priceConfirmDialog') && document.getElementById('priceConfirmDialog').open);
-  await page.locator('#priceConfirmOk').click();
-  await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
-  await page.waitForFunction(() => document.getElementById('priceRevision').textContent.indexOf('7') >= 0, undefined, { timeout: 5000 });
-  if (capturedPut.length <= putCountBeforeRestore || capturedSync.length <= syncCountBeforeRestore) {
-    throw new Error('confirming restore must send PUT without the custom model and POST sync');
-  }
 
   // Adding a price while on Sync settings tab must auto-switch back to Price list on save.
   await page.locator('#pricingTabSyncBtn').click();
@@ -475,20 +522,56 @@ try {
   await page.locator('#priceEditOutput').fill('4');
   await page.locator('#priceEditSave').click();
   await page.waitForFunction(() => !document.getElementById('priceEditDialog').open, undefined, { timeout: 5000 });
-  const groupCostAfterSave = await page.evaluate(() => {
+  // The saved entry is adopted at once; the statistics follow in a separate refresh without waiting for the 15s tick.
+  const groupCostCell = () => page.evaluate(() => {
     const row = Array.from(document.querySelectorAll('#groups tr')).find((tr) => tr.querySelector('td[data-column="model"]')?.textContent === 'pricing-browser-model');
     return row ? row.querySelector('td[data-column="estimated_cost"]')?.textContent : null;
   });
+  await page.waitForFunction(() => {
+    const row = Array.from(document.querySelectorAll('#groups tr')).find((tr) => tr.querySelector('td[data-column="model"]')?.textContent === 'pricing-browser-model');
+    return row && (row.querySelector('td[data-column="estimated_cost"]')?.textContent || '').includes('1.23');
+  }, undefined, { timeout: 5000 });
+  const groupCostAfterSave = await groupCostCell();
   if (!groupCostAfterSave || groupCostAfterSave.indexOf('1.23') < 0) {
     throw new Error(`saving price edit must refresh #groups cost cell immediately, got ${JSON.stringify(groupCostAfterSave)}`);
   }
 
-  // If restore's /prices/sync fails after PUT deletion, #pricingDialog must stay busy (and block Escape) until recovery GET /prices finishes.
+  // A restore the server refuses leaves the stored price as it is: nothing was deleted ahead of it, the
+  // entry is still there, and the dialog is usable again.
+  const putCountBeforeRefused = capturedPut.length;
+  failNextSync = true;
+  await page.locator('#priceList tr[data-model="openai/gpt-added"] .restore-price').click();
+  await page.waitForFunction(() => document.getElementById('priceConfirmDialog') && document.getElementById('priceConfirmDialog').open);
+  await page.locator('#priceConfirmOk').click();
+  await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
+  await page.waitForFunction(() => document.getElementById('priceError').textContent.includes('sync failed'), undefined, { timeout: 5000 });
+  const refusedRestoreState = await page.evaluate(() => ({
+    cancelDisabled: document.getElementById('cancelPricing').disabled,
+    priceError: document.getElementById('priceError').textContent.trim(),
+    rowKept: Boolean(document.querySelector('#priceList tr[data-model="openai/gpt-added"] .price-edit-link:not(:disabled)')),
+  }));
+  if (capturedPut.length !== putCountBeforeRefused || refusedRestoreState.cancelDisabled || !refusedRestoreState.rowKept || host.book().prices['openai/gpt-added']?.input !== 1) {
+    throw new Error(`a refused restore must keep the stored price and the dialog usable: ${JSON.stringify({ putDiff: capturedPut.length - putCountBeforeRefused, ...refusedRestoreState })}`);
+  }
+
+  // A write whose answer never arrives: #pricingDialog stays busy (and blocks Escape) until the book was
+  // read back, the stored price is not assumed gone, and nothing is submitted a second time.
   let resolveRecoveryPrices;
   holdNextGetPricesGate = { promise: new Promise((resolve) => { resolveRecoveryPrices = resolve; }), resolve: resolveRecoveryPrices };
   holdGetPricesRequested = false;
-  failNextSync = true;
-  await page.locator('#priceList tr[data-model="openai/gpt-added"] .restore-price').click();
+  const syncCountBeforeLost = capturedSync.length;
+  const putCountBeforeLost = capturedPut.length;
+  // The next PUT /prices is cut before it reaches the server; its answer never arrives. (A server that closes the
+  // connection would let the browser retry the idempotent PUT on its own, which is not a lost answer.)
+  const cutPriceWrite = async (route) => {
+    if (route.request().method() !== 'PUT') { await route.continue(); return; }
+    capturedPut.push(route.request().postDataJSON());
+    await route.abort('connectionreset');
+  };
+  // One and the same matcher goes into route() and unroute(): the handler is removed by reference.
+  const priceWriteUrl = (url) => url.pathname === `${managementBase}/prices`;
+  await page.route(priceWriteUrl, cutPriceWrite);
+  await page.locator('#priceList tr[data-model="openai/gpt-added"] .remove-model-price').click();
   await page.waitForFunction(() => document.getElementById('priceConfirmDialog') && document.getElementById('priceConfirmDialog').open);
   await page.locator('#priceConfirmOk').click();
   await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
@@ -504,12 +587,124 @@ try {
     dialogClosing: document.getElementById('pricingDialog').classList.contains('is-closing'),
     priceError: document.getElementById('priceError').textContent.trim(),
   }));
-  if (!busyRecoveryState.cancelDisabled || !busyRecoveryState.dialogOpen || busyRecoveryState.dialogClosing || !busyRecoveryState.priceError.includes('sync failed')) {
+  if (!busyRecoveryState.cancelDisabled || !busyRecoveryState.dialogOpen || busyRecoveryState.dialogClosing) {
     resolveRecoveryPrices();
-    throw new Error(`restore sync failure must keep dialog busy and block Escape until recovery completes: ${JSON.stringify(busyRecoveryState)}`);
+    throw new Error(`a lost save answer must keep the dialog busy and block Escape until the book was read back: ${JSON.stringify(busyRecoveryState)}`);
   }
   resolveRecoveryPrices();
-  await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && !document.querySelector('#priceList tr[data-model="openai/gpt-added"]'), undefined, { timeout: 5000 });
+  await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && document.getElementById('priceError').textContent.includes('openai/gpt-added'), undefined, { timeout: 5000 });
+  await page.unroute(priceWriteUrl, cutPriceWrite);
+  await page.waitForTimeout(300);
+  // The read-back shows the entry as still stored (the request never reached the server), so the row stays.
+  const rowAfterLostAnswer = await page.locator('#priceList tr[data-model="openai/gpt-added"]').count();
+  if (capturedPut.length !== putCountBeforeLost + 1 || capturedSync.length !== syncCountBeforeLost || rowAfterLostAnswer !== 1) {
+    throw new Error(`a lost answer must be verified by reading the book, never by submitting again: ${JSON.stringify({ putDiff: capturedPut.length - putCountBeforeLost, syncDiff: capturedSync.length - syncCountBeforeLost, rowAfterLostAnswer })}`);
+  }
+
+  // A single-entry restore whose answer never arrives keeps #pricingDialog busy until recovery GET /prices finishes.
+  let resolveLostRestoreRead;
+  holdNextGetPricesGate = { promise: new Promise((resolve) => { resolveLostRestoreRead = resolve; }), resolve: resolveLostRestoreRead };
+  holdGetPricesRequested = false;
+  const abortRestoreSync = async (route) => {
+    if (route.request().method() === 'POST') {
+      await route.abort('connectionreset');
+      return;
+    }
+    await route.continue();
+  };
+  const syncRouteMatcher = (url) => url.pathname === `${managementBase}/prices/sync`;
+  await page.route(syncRouteMatcher, abortRestoreSync);
+  await page.locator('#priceList tr[data-model="openai/gpt-added"] .restore-price').click();
+  await page.waitForFunction(() => document.getElementById('priceConfirmDialog') && document.getElementById('priceConfirmDialog').open);
+  await page.locator('#priceConfirmOk').click();
+  await page.waitForFunction(() => !document.getElementById('priceConfirmDialog').open);
+  while (!holdGetPricesRequested) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(40);
+  const busyRestoreState = await page.evaluate(() => ({
+    cancelDisabled: document.getElementById('cancelPricing').disabled,
+    dialogOpen: document.getElementById('pricingDialog').open,
+  }));
+  if (!busyRestoreState.cancelDisabled || !busyRestoreState.dialogOpen) {
+    resolveLostRestoreRead();
+    throw new Error(`lost restore must keep #pricingDialog busy and block Escape until GET /prices settles: ${JSON.stringify(busyRestoreState)}`);
+  }
+  resolveLostRestoreRead();
+  await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && document.getElementById('priceError').textContent.includes('openai/gpt-added'), undefined, { timeout: 5000 });
+  await page.unroute(syncRouteMatcher, abortRestoreSync);
+
+  // Hot locale switch while #priceEditDialog is open re-translates #priceEditTitle without discarding unsaved draft values.
+  await page.locator('#priceList tr[data-model="openai/gpt-test"] .price-edit-link').click();
+  await page.locator('#priceEditDialog').waitFor({ state: 'visible' });
+  await page.locator('#priceEditInput').fill('99');
+  const titleSwitchCheck = await page.evaluate(() => {
+    const before = document.getElementById('priceEditTitle').textContent.trim();
+    Object.defineProperty(navigator, 'languages', { configurable: true, get: () => ['en'] });
+    window.dispatchEvent(new Event('languagechange'));
+    const inEn = document.getElementById('priceEditTitle').textContent.trim();
+    const draftKept = document.getElementById('priceEditInput').value;
+    Object.defineProperty(navigator, 'languages', { configurable: true, get: () => ['zh-CN'] });
+    window.dispatchEvent(new Event('languagechange'));
+    const backZh = document.getElementById('priceEditTitle').textContent.trim();
+    return { before, inEn, draftKept, backZh };
+  });
+  if (titleSwitchCheck.before !== '编辑模型定价' || titleSwitchCheck.inEn !== 'Edit model pricing' || titleSwitchCheck.backZh !== '编辑模型定价' || titleSwitchCheck.draftKept !== '99') {
+    throw new Error(`hot locale change must update open #priceEditTitle while preserving drafts: ${JSON.stringify(titleSwitchCheck)}`);
+  }
+  await page.locator('#priceEditCancel').click();
+
+  // Pre-sync /v1/models failure must not stamp lastSyncStatus with "Sync failed".
+  await page.locator('#pricingTabSyncBtn').click();
+  const modelsRouteMatcher = (url) => url.pathname === '/v1/models';
+  const failModelsOnce = async (route) => {
+    await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'catalog unavailable' }) });
+  };
+  await page.route(modelsRouteMatcher, failModelsOnce);
+  await page.locator('#cliModelsKeyInput').fill('catalog-browser-key');
+  await page.locator('#syncPrices').click();
+  await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && document.getElementById('priceError').textContent.trim().length > 0, undefined, { timeout: 5000 });
+  const preSyncFailState = await page.evaluate(() => ({
+    priceError: document.getElementById('priceError').textContent.trim(),
+    lastSync: document.getElementById('lastSyncStatus').textContent.trim(),
+    catalog: document.getElementById('modelCatalogStatus').textContent.trim(),
+  }));
+  if (!preSyncFailState.priceError || preSyncFailState.lastSync.includes('同步失败') || !preSyncFailState.catalog.includes('加载失败')) {
+    throw new Error(`/v1/models failure before sync must not mark lastSyncStatus as syncFailed: ${JSON.stringify(preSyncFailState)}`);
+  }
+  await page.unroute(modelsRouteMatcher, failModelsOnce);
+
+  // Batch sync lost answer must hold pricingBusy during recovery readback and align lastSyncStatus with writeUnverifiedSync.
+  let resolveLostBatchRead;
+  holdNextGetPricesGate = { promise: new Promise((resolve) => { resolveLostBatchRead = resolve; }), resolve: resolveLostBatchRead };
+  holdGetPricesRequested = false;
+  await page.route(syncRouteMatcher, abortRestoreSync);
+  await page.locator('#syncPrices').click();
+  while (!holdGetPricesRequested) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(40);
+  const busyBatchState = await page.evaluate(() => ({
+    cancelDisabled: document.getElementById('cancelPricing').disabled,
+    dialogOpen: document.getElementById('pricingDialog').open,
+  }));
+  if (!busyBatchState.cancelDisabled || !busyBatchState.dialogOpen) {
+    resolveLostBatchRead();
+    throw new Error(`lost batch sync must keep #pricingDialog busy until GET /prices settles: ${JSON.stringify(busyBatchState)}`);
+  }
+  resolveLostBatchRead();
+  await page.waitForFunction(() => !document.getElementById('cancelPricing').disabled && document.getElementById('priceError').textContent.includes('未收到同步结果'), undefined, { timeout: 5000 });
+  await page.unroute(syncRouteMatcher, abortRestoreSync);
+  const lostBatchState = await page.evaluate(() => ({
+    priceError: document.getElementById('priceError').textContent.trim(),
+    lastSync: document.getElementById('lastSyncStatus').textContent.trim(),
+  }));
+  if (!lostBatchState.priceError.includes('未收到同步结果') || lostBatchState.lastSync !== lostBatchState.priceError) {
+    throw new Error(`lost batch sync must align lastSyncStatus with writeUnverifiedSync: ${JSON.stringify(lostBatchState)}`);
+  }
+  await page.locator('#pricingTabListBtn').click();
 
   // Info-tips inside modal <dialog> must mount inside the dialog (Top Layer), keep the modal open when dismissed via Escape, and close on tab switch.
   // #pricingLockInfoTip explicitly opens below the trigger to stay clear of host top floating controls, and the desktop pricing table fits all 8 columns without horizontal overflow while keeping overflow-x:auto.
@@ -1107,6 +1302,21 @@ try {
   if (landscapeScroll.bodyOverflowY !== 'auto' || landscapeScroll.bodyRadius !== '13px' || landscapeScroll.dialogTransform !== 'none') {
     throw new Error(`short-height wide pricing dialog must scroll inside rounded .dialog-body with transform-free outer dialog: ${JSON.stringify(landscapeScroll)}`);
   }
+  await page.locator('#pricingTabSyncBtn').click();
+  const landscapeSyncOverflow = await page.evaluate(() => {
+    const body = document.querySelector('#pricingDialog .dialog-body');
+    const tab = document.getElementById('pricingTabSync');
+    const st = getComputedStyle(tab);
+    return {
+      overflowX: st.overflowX,
+      overflowY: st.overflowY,
+      bodyOverflowX: body.scrollWidth - body.clientWidth,
+    };
+  });
+  if (landscapeSyncOverflow.overflowX !== 'visible' || landscapeSyncOverflow.overflowY !== 'visible' || landscapeSyncOverflow.bodyOverflowX > 0) {
+    throw new Error(`short-height wide #pricingTabSync must un-constrain overflow to visible without horizontal overflow: ${JSON.stringify(landscapeSyncOverflow)}`);
+  }
+  await page.locator('#pricingTabListBtn').click();
   await page.evaluate(() => { document.getElementById('cancelPricing').click(); });
   await page.waitForTimeout(20);
   await page.evaluate(() => { document.getElementById('pricingButton').click(); });

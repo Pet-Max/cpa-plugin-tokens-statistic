@@ -5,7 +5,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/errs"
 	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/store"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
@@ -21,16 +20,19 @@ func (r *pluginRuntime) apiKeyInfoResponse() (pluginapi.ManagementResponse, erro
 	}
 	labels, err := r.store.APIKeyLabels()
 	if err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]string{"error": err.Error()}), nil
+		return errorResponse(err), nil
 	}
 	crypto := r.crypto
-	return jsonResponse(http.StatusOK, map[string]any{
+	return r.stampStoreEpoch(jsonResponse(http.StatusOK, map[string]any{
 		"api_key_tracking_enabled":    crypto.Enabled,
 		"api_key_uses_default_secret": crypto.Enabled && crypto.UsesDefaultSecret,
 		"api_key_labels":              labels,
-	}), nil
+	})), nil
 }
 
+// setAPIKeyLabelResponse stores one API key label. Both the PUT body and the
+// retained GET query form are writes and therefore require X-Store-Epoch, so
+// a label saved from a page that predates a restore or reset is refused.
 func (r *pluginRuntime) setAPIKeyLabelResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	var input struct {
 		Ref   string `json:"ref"`
@@ -63,13 +65,20 @@ func (r *pluginRuntime) setAPIKeyLabelResponse(request pluginapi.ManagementReque
 	if err := store.ValidateAPIKeyLabel(input.Ref, input.Label); err != nil {
 		return jsonResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 	}
+	epoch, err := storeEpochFromRequest(request)
+	if err != nil {
+		return errorResponse(err), nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.store == nil {
 		return jsonResponse(http.StatusServiceUnavailable, map[string]string{"error": "storage is not initialized"}), nil
 	}
-	if err := r.store.SetAPIKeyLabel(input.Ref, input.Label); err != nil {
-		return jsonResponse(errs.HTTPStatus(err), map[string]string{"error": err.Error()}), nil
+	if err := r.store.SetAPIKeyLabel(input.Ref, input.Label, epoch); err != nil {
+		return errorResponse(err), nil
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"saved": true, "ref": input.Ref, "label": input.Label}), nil
+	// The label was saved under the caller's epoch, so the response names it.
+	response := jsonResponse(http.StatusOK, map[string]any{"saved": true, "ref": input.Ref, "label": input.Label})
+	response.Headers.Set(StoreEpochHeader, epoch)
+	return response, nil
 }

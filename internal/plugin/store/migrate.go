@@ -314,7 +314,9 @@ func migratePriceMetadata(meta *bolt.Bucket, version uint64) error {
 		if err := json.Unmarshal(raw, &stored); err != nil {
 			return fmt.Errorf("decode model prices: %w", err)
 		}
-		normalized, err := NormalizeModelPrices(stored)
+		// Reading never rejects a persisted book for its size alone: over-limit
+		// books must open, back up, and restore. Entry validity is still checked.
+		normalized, err := normalizeModelPricesUnbounded(stored)
 		if err != nil {
 			return fmt.Errorf("validate model prices: %w", err)
 		}

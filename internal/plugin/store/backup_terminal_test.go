@@ -2,9 +2,13 @@ package store
 
 import (
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +147,15 @@ func TestRespondTerminalRepliesToEveryCommand(t *testing.T) {
 	prices = make(chan priceQueryResult, 1)
 	actor.respondTerminal(syncPricesCommand{resp: prices})
 	expectErr("prices sync", (<-prices).err)
+	prices = make(chan priceQueryResult, 1)
+	actor.respondTerminal(priceEntryCommand{resp: prices})
+	expectErr("price entry", (<-prices).err)
+	prices = make(chan priceQueryResult, 1)
+	actor.respondTerminal(priceSettingsCommand{resp: prices})
+	expectErr("price settings", (<-prices).err)
+	prices = make(chan priceQueryResult, 1)
+	actor.respondTerminal(priceRestoreCommand{resp: prices})
+	expectErr("price restore", (<-prices).err)
 
 	observed := make(chan observedModelsResult, 1)
 	actor.respondTerminal(observedModelsCommand{resp: observed})
@@ -172,6 +185,68 @@ func TestRespondTerminalRepliesToEveryCommand(t *testing.T) {
 	actor.respondTerminal(closeCommand{resp: closed})
 	if err := <-closed; err != nil {
 		t.Fatalf("close must release the waiter without error, got %v", err)
+	}
+}
+
+// The enumeration above is kept by hand, so this check reads the package's
+// own declarations instead: every *Command type needs a case in respondWith,
+// or its sender would block forever on the recovery and terminal paths.
+func TestRespondWithHasACaseForEveryCommandType(t *testing.T) {
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]bool{}
+	handled := map[string]bool{}
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			switch item := decl.(type) {
+			case *ast.FuncDecl:
+				if item.Name.Name != "respondWith" || item.Recv == nil || len(item.Body.List) == 0 {
+					continue
+				}
+				switchStmt, ok := item.Body.List[0].(*ast.TypeSwitchStmt)
+				if !ok {
+					t.Fatalf("%s: respondWith no longer starts with a type switch; update this check", path)
+				}
+				for _, stmt := range switchStmt.Body.List {
+					for _, expr := range stmt.(*ast.CaseClause).List {
+						if ident, ok := expr.(*ast.Ident); ok {
+							handled[ident.Name] = true
+						}
+					}
+				}
+			case *ast.GenDecl:
+				if item.Tok != token.TYPE {
+					continue
+				}
+				for _, spec := range item.Specs {
+					if name := spec.(*ast.TypeSpec).Name.Name; strings.HasSuffix(name, "Command") {
+						declared[name] = true
+					}
+				}
+			}
+		}
+	}
+	if len(declared) == 0 || len(handled) == 0 {
+		t.Fatalf("command declarations=%d handled=%d; the check lost its subject", len(declared), len(handled))
+	}
+	var missing []string
+	for name := range declared {
+		if !handled[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		t.Fatalf("respondWith has no case for: %s", strings.Join(missing, ", "))
 	}
 }
 

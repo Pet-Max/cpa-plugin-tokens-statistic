@@ -206,7 +206,7 @@ func TestStoreCostsResolveSynchronizedIgnoredSuffix(t *testing.T) {
 			Input: 2, Output: 12, CacheRead: 0.2, Source: PriceSourceModelsDev,
 			CatalogProvider: "google", CatalogModel: "gemini-3.1-pro-preview",
 		},
-	}, settings, PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0); err != nil {
+	}, settings, PriceSyncMetadata{Observed: 1, Matched: 1, CompletedAt: time.Now().UTC()}, 0, store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -431,7 +431,7 @@ func TestCostQueryCacheInvalidatesOnRecordPriceAndReset(t *testing.T) {
 	if scans.Load() != 3 {
 		t.Fatalf("price invalidation scans = %d, want 3", scans.Load())
 	}
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.QueryCosts("24h"); err != nil {

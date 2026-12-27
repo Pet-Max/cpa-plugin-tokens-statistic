@@ -83,7 +83,8 @@ try {
 
   await page.locator('#refreshButton').click();
   await until(() => costQueue.length === 1);
-  await page.waitForFunction(() => document.getElementById('estimatedCost').textContent === '~$2.00');
+  // Same scope, valid previous costs: the text stays as it is while the newer snapshot loads (no stale marker).
+  await page.waitForFunction(() => document.getElementById('estimatedCost').textContent === '$2.00');
   assert.equal((await page.evaluate(() => window.__linked.state())).pending, true);
   send(costQueue.shift(), { error: 'cost-offline' }, 503);
   await page.waitForFunction(() => window.__linked.state().error.includes('cost-offline'));
@@ -144,9 +145,15 @@ try {
   await page.waitForFunction(() => !document.getElementById('priceEditDialog').open);
   await until(() => groupReads > beforeReads);
   await page.waitForFunction(() => window.__linked.state().amount === 7 && window.__linked.state().groupAmount === 7);
-  assert.equal(capture.putPrices[0].prices[model].cache_creation, 3);
-  assert.equal(capture.putPrices[0].prices[model].cache_creation_5m, 4);
-  assert.equal(capture.putPrices[0].prices[model].cache_creation_1h, 8);
+  // One model per write: the entry is sent with the version of the entry the form was opened on.
+  assert.equal(capture.putPrices.length, 1);
+  assert.equal(capture.putPrices[0].op, 'set');
+  assert.equal(capture.putPrices[0].model, model);
+  assert.equal(typeof capture.putPrices[0].expected_entry_version, 'string');
+  assert.equal(capture.putPrices[0].prices, undefined);
+  assert.equal(capture.putPrices[0].price.cache_creation, 3);
+  assert.equal(capture.putPrices[0].price.cache_creation_5m, 4);
+  assert.equal(capture.putPrices[0].price.cache_creation_1h, 8);
   await page.locator('#cancelPricing').click();
 
   holdExport = true;
@@ -158,9 +165,11 @@ try {
   await waitForExports(page, 2);
   const exports = await readCapturedExports(page);
   assert.equal(exportReads, 1);
+  // One snapshot, two files: the request details keep their 28 columns, the model details end with the anonymous key code.
+  assert.deepEqual(exports.map((item) => item.name.replace(/-.*$/, '')), ['request', 'model']);
+  assert.deepEqual(exports.map((item) => item.text.split(/\r?\n/)[0].split(',').length), [28, 29]);
   for (const item of exports) {
     assert.ok(item.text.includes(model), 'in-flight export must retain its original model filter');
-    assert.equal(item.text.split(/\r?\n/)[0].split(',').length, 28);
   }
   assert.deepEqual(errors, []);
 } finally {

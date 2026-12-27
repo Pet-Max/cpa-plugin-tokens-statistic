@@ -20,13 +20,17 @@ func (s *Store) QueryDashboardPreferences() (DashboardPreferences, error) {
 	return result.preferences, result.err
 }
 
-func (s *Store) SaveDashboardPreferences(preferences DashboardPreferences) (DashboardPreferences, error) {
+// SaveDashboardPreferences persists the dashboard preferences. expectedEpoch
+// must be the epoch the caller loaded its preferences under, so a page closed
+// or saved after a restore cannot write the previous database's preferences
+// into the restored one.
+func (s *Store) SaveDashboardPreferences(preferences DashboardPreferences, expectedEpoch string) (DashboardPreferences, error) {
 	normalized, err := NormalizeDashboardPreferences(preferences)
 	if err != nil {
 		return DashboardPreferences{}, errs.WithStatus(400, "%v", err)
 	}
 	result, err := requestStore(s, func(resp chan preferencesResult) any {
-		return savePreferencesCommand{preferences: normalized, resp: resp}
+		return savePreferencesCommand{preferences: normalized, expectedEpoch: expectedEpoch, resp: resp}
 	})
 	if err != nil {
 		return DashboardPreferences{}, err
@@ -90,8 +94,8 @@ var requestColumnKeys = []string{
 	"time", "model", "alias", "response_model", "source", "api_key", "service_tier", "result", "ttft_ns", "latency_ns", "tps",
 	"reasoning_effort", "input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens",
 	"cache_creation_tokens", "total_tokens", "cache_hit", "cache_hit_rate", "estimated_cost", "price_source",
-	// generation_ns is a legacy key of the latency column; it stays
-	// accepted so preferences saved by older builds still normalize.
+	// generation_ns is a historical alias for the latency column; it stays
+	// accepted so older persisted preference payloads still normalize cleanly.
 	"generation_ns",
 }
 

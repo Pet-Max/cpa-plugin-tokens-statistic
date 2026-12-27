@@ -6,6 +6,7 @@ import (
 	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/apikey"
 	"github.com/Pet-Max/cpa-plugin-tokens-statistic/internal/plugin/errs"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -163,6 +164,14 @@ type Filter struct {
 	APIKeyGeneration uint64
 	APIKeyRefSet     string
 	Model            string
+	ModelKind        ModelKind
+}
+
+// withoutModel drops the model filter, kind included, for the catalogs that
+// list what exists regardless of the selected model.
+func (f Filter) withoutModel() Filter {
+	f.Model, f.ModelKind = "", ""
+	return f
 }
 
 func newUsageFilter(source, apiKeyIdentity string) Filter {
@@ -203,7 +212,7 @@ func (f Filter) matches(dimensions Dimensions) bool {
 	if f.Source != "" && dimensions.Source != f.Source {
 		return false
 	}
-	if f.Model != "" && !ModelFilterMatches(f.Model, dimensions.Model) {
+	if (f.Model != "" || f.ModelKind != "") && !f.ModelKind.matches(f.Model, dimensions.Model) {
 		return false
 	}
 	if f.APIKeyRefSet != "" {
@@ -667,29 +676,34 @@ type StatsResponse struct {
 	ModelSeries       []ModelSeriesPoint `json:"model_series"`
 	Sources           []string           `json:"sources"`
 	AllModels         []string           `json:"all_models"`
+	HasUntitledModel  bool               `json:"has_untitled_model"`
 	APIKeys           []APIKeyOption     `json:"api_keys,omitempty"`
 }
 
 // InitialStatsResponse excludes dimension rows and per-model time points so the
 // dashboard can render its first screen without parsing the largest payloads.
 type InitialStatsResponse struct {
-	SchemaVersion     uint32         `json:"schema_version"`
-	GeneratedAt       time.Time      `json:"generated_at"`
-	Range             string         `json:"range"`
-	Scope             string         `json:"scope,omitempty"`
-	TZName            string         `json:"tz_name,omitempty"`
-	PriceBookRevision uint64         `json:"price_book_revision,omitempty"`
-	HighWater         uint64         `json:"high_water,omitempty"`
-	DataGeneration    uint64         `json:"data_generation,omitempty"`
-	RetainedSince     time.Time      `json:"retained_since"`
-	LastUsed          time.Time      `json:"last_used"`
-	BucketSeconds     uint64         `json:"bucket_seconds"`
-	Summary           Counters       `json:"summary"`
-	Models            []ModelStats   `json:"models"`
-	Series            []SeriesPoint  `json:"series"`
-	Sources           []string       `json:"sources"`
-	AllModels         []string       `json:"all_models"`
-	APIKeys           []APIKeyOption `json:"api_keys,omitempty"`
+	SchemaVersion     uint32        `json:"schema_version"`
+	GeneratedAt       time.Time     `json:"generated_at"`
+	Range             string        `json:"range"`
+	Scope             string        `json:"scope,omitempty"`
+	TZName            string        `json:"tz_name,omitempty"`
+	PriceBookRevision uint64        `json:"price_book_revision,omitempty"`
+	HighWater         uint64        `json:"high_water,omitempty"`
+	DataGeneration    uint64        `json:"data_generation,omitempty"`
+	RetainedSince     time.Time     `json:"retained_since"`
+	LastUsed          time.Time     `json:"last_used"`
+	BucketSeconds     uint64        `json:"bucket_seconds"`
+	Summary           Counters      `json:"summary"`
+	Models            []ModelStats  `json:"models"`
+	Series            []SeriesPoint `json:"series"`
+	Sources           []string      `json:"sources"`
+	AllModels         []string      `json:"all_models"`
+	// HasUntitledModel reports that requests without a model name exist in
+	// range. They are not listed in AllModels; the dashboard offers them under
+	// its own localized label and selects them with model kind untitled.
+	HasUntitledModel bool           `json:"has_untitled_model"`
+	APIKeys          []APIKeyOption `json:"api_keys,omitempty"`
 }
 
 type StatsTrendResponse struct {
@@ -796,12 +810,11 @@ func buildStatsWithOptions(data map[aggregateKey]Counters, since, lastUsed time.
 	summary := Counters{}
 	sources := make(map[string]struct{})
 	apiKeyRefs := make(map[string]struct{})
-	modelFreeFilter := filter
-	modelFreeFilter.Model = ""
+	modelFreeFilter := filter.withoutModel()
 	allModels := make(map[string]struct{})
-	catalogFilter := filter
+	hasUntitledModel := false
+	catalogFilter := filter.withoutModel()
 	catalogFilter.Source = ""
-	catalogFilter.Model = ""
 	for key, rawCounters := range data {
 		bucketTime := time.Unix(key.Hour, 0).UTC()
 		if !queryRange.Start.IsZero() && bucketTime.Before(queryRange.Start) {
@@ -821,6 +834,8 @@ func buildStatsWithOptions(data map[aggregateKey]Counters, since, lastUsed time.
 		if modelFreeFilter.matches(dimensions) {
 			if model := CompactModelName(dimensions.Model); model != "" {
 				allModels[model] = struct{}{}
+			} else if counters.Requests > 0 {
+				hasUntitledModel = true
 			}
 		}
 		if ref := apikey.Ref(dimensions.APIKeyGeneration, dimensions.APIKeyHash); ref != "" {
@@ -930,19 +945,20 @@ func buildStatsWithOptions(data map[aggregateKey]Counters, since, lastUsed time.
 	sort.Slice(apiKeys, func(i, j int) bool { return apiKeys[i].Ref < apiKeys[j].Ref })
 
 	return StatsResponse{
-		SchemaVersion: 1,
-		GeneratedAt:   now.UTC(),
-		Range:         queryRange.Name,
-		Scope:         scope,
-		RetainedSince: since.UTC(),
-		LastUsed:      lastUsed.UTC(),
-		Summary:       summary,
-		Groups:        groupRows,
-		Series:        points,
-		ModelSeries:   modelPoints,
-		Sources:       sourceValues,
-		AllModels:     sortedStringSet(allModels),
-		APIKeys:       apiKeys,
+		SchemaVersion:    1,
+		GeneratedAt:      now.UTC(),
+		Range:            queryRange.Name,
+		Scope:            scope,
+		RetainedSince:    since.UTC(),
+		LastUsed:         lastUsed.UTC(),
+		Summary:          summary,
+		Groups:           groupRows,
+		Series:           points,
+		ModelSeries:      modelPoints,
+		Sources:          sourceValues,
+		AllModels:        sortedStringSet(allModels),
+		HasUntitledModel: hasUntitledModel,
+		APIKeys:          apiKeys,
 	}
 }
 
@@ -1054,6 +1070,116 @@ func ModelFilterMatches(requested, model string) bool {
 		return true
 	}
 	return model == "" && (requested == LegacyUntitledModelName || requested == untitledModelFilter)
+}
+
+// ModelKind makes a model filter unambiguous. "named" matches exactly the
+// model carrying the filter value as its name; "untitled" matches requests
+// without a model name. Without a kind the value keeps its older meaning
+// (ModelFilterMatches), under which the unnamed-model spellings cannot be
+// told apart from a model that really carries such a name.
+type ModelKind string
+
+const (
+	ModelKindNamed    ModelKind = "named"
+	ModelKindUntitled ModelKind = "untitled"
+)
+
+// ParseModelKind reads a model kind; "" keeps the older meaning of the value.
+func ParseModelKind(raw string) (ModelKind, error) {
+	switch ModelKind(strings.TrimSpace(raw)) {
+	case "":
+		return ModelKind(""), nil
+	case ModelKindNamed:
+		return ModelKindNamed, nil
+	case ModelKindUntitled:
+		return ModelKindUntitled, nil
+	}
+	return ModelKind(""), errs.WithStatus(400, "model kind must be named or untitled")
+}
+
+// matches reports whether a stored model satisfies a filter for requested.
+func (k ModelKind) matches(requested, model string) bool {
+	switch k {
+	case ModelKindNamed:
+		return requested != "" && model == CompactModelName(requested)
+	case ModelKindUntitled:
+		return model == ""
+	}
+	return ModelFilterMatches(requested, model)
+}
+
+// values lists the stored model names a filter accepts, the empty string
+// standing for requests without a model name. Two filters can match the same
+// request only when their lists share a value.
+func (k ModelKind) values(requested string) []string {
+	switch k {
+	case ModelKindNamed:
+		if requested == "" {
+			return nil
+		}
+		return []string{requested}
+	case ModelKindUntitled:
+		return []string{""}
+	}
+	if requested == untitledModelFilter || requested == LegacyUntitledModelName {
+		return []string{requested, ""}
+	}
+	return []string{requested}
+}
+
+// ModelFiltersOverlap reports whether two model filters can match the same
+// request: true unless every model one accepts is rejected by the other.
+func ModelFiltersOverlap(leftKind ModelKind, left string, rightKind ModelKind, right string) bool {
+	_, _, ok := IntersectModelFilter(leftKind, left, rightKind, right)
+	return ok
+}
+
+// IntersectModelFilter narrows one model filter by another: the result accepts
+// exactly the stored model names both accept, so a query can carry both
+// filters as one. A filter without a kind and without a value is no filter.
+// ok is false when the filters share nothing. The result takes the narrowest
+// spelling of what they share: the unnamed requests, one named model, or, when
+// both sides mean the same older unnamed-model spelling, that spelling.
+func IntersectModelFilter(leftKind ModelKind, left string, rightKind ModelKind, right string) (kind ModelKind, name string, ok bool) {
+	if leftKind == "" && left == "" {
+		return rightKind, right, true
+	}
+	if rightKind == "" && right == "" {
+		return leftKind, left, true
+	}
+	rightValues := rightKind.values(CompactModelName(right))
+	var common []string
+	for _, value := range leftKind.values(CompactModelName(left)) {
+		if slices.Contains(rightValues, value) {
+			common = append(common, value)
+		}
+	}
+	switch len(common) {
+	case 0:
+		return "", "", false
+	case 1:
+		if common[0] == "" {
+			return ModelKindUntitled, "", true
+		}
+		return ModelKindNamed, common[0], true
+	default:
+		return "", common[0], true
+	}
+}
+
+// ModelIsExcluded reports whether a stored model is left out by an exclusion
+// list: the listed names under their kind, plus requests without a model name
+// when excludeUntitled is set.
+func ModelIsExcluded(model string, excluded []string, kind ModelKind, excludeUntitled bool) bool {
+	if excludeUntitled && model == "" {
+		return true
+	}
+	for _, name := range excluded {
+		if kind.matches(name, model) {
+			return true
+		}
+	}
+	return false
 }
 
 type bucketIntervalKey struct {
@@ -1308,12 +1434,11 @@ func buildInitialStatsWithOptions(data map[aggregateKey]Counters, since, lastUse
 	models := make(map[string]compactModelAggregate)
 	sources := make(map[string]struct{})
 	apiKeyRefs := make(map[string]struct{})
-	modelFreeFilter := filter
-	modelFreeFilter.Model = ""
+	modelFreeFilter := filter.withoutModel()
 	allModels := make(map[string]struct{})
-	catalogFilter := filter
+	hasUntitledModel := false
+	catalogFilter := filter.withoutModel()
 	catalogFilter.Source = ""
-	catalogFilter.Model = ""
 	summary := Counters{}
 	for key, rawCounters := range data {
 		bucketTime := time.Unix(key.Hour, 0).UTC()
@@ -1331,6 +1456,8 @@ func buildInitialStatsWithOptions(data map[aggregateKey]Counters, since, lastUse
 		if modelFreeFilter.matches(dimensions) {
 			if model := CompactModelName(dimensions.Model); model != "" {
 				allModels[model] = struct{}{}
+			} else if counters.Requests > 0 {
+				hasUntitledModel = true
 			}
 		}
 		if ref := apikey.Ref(dimensions.APIKeyGeneration, dimensions.APIKeyHash); ref != "" {
@@ -1355,7 +1482,7 @@ func buildInitialStatsWithOptions(data map[aggregateKey]Counters, since, lastUse
 		sourceValues = append(sourceValues, source)
 	}
 	sort.Strings(sourceValues)
-	return InitialStatsResponse{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, Scope: scope, TZName: opts.TZName, RetainedSince: since.UTC(), LastUsed: lastUsed.UTC(), BucketSeconds: bucketSeconds, Summary: summary, Models: sortedCompactModels(models), Series: sortedCompactSeriesIntervals(series), Sources: sourceValues, AllModels: sortedStringSet(allModels), APIKeys: sortedStatsAPIKeys(apiKeyRefs, apiKeyCiphertexts)}
+	return InitialStatsResponse{SchemaVersion: 2, GeneratedAt: now.UTC(), Range: queryRange.Name, Scope: scope, TZName: opts.TZName, RetainedSince: since.UTC(), LastUsed: lastUsed.UTC(), BucketSeconds: bucketSeconds, Summary: summary, Models: sortedCompactModels(models), Series: sortedCompactSeriesIntervals(series), Sources: sourceValues, AllModels: sortedStringSet(allModels), HasUntitledModel: hasUntitledModel, APIKeys: sortedStatsAPIKeys(apiKeyRefs, apiKeyCiphertexts)}
 }
 
 func sortedStringSet(values map[string]struct{}) []string {

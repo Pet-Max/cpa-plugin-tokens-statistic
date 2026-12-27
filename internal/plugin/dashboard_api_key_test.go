@@ -47,7 +47,9 @@ func TestAPIKeyDashboardContracts(t *testing.T) {
 		"api_key_uses_default_secret",
 		"api(managementBase+'/api-key-info')",
 		"api(managementBase+'/api-key-labels'",
-		"body:JSON.stringify({ref:editingAPIKeyRef,label:value})",
+		// The save is bound to the key the dialog was opened for and to the database instance of that moment.
+		"var ref=editingAPIKeyRef,epoch=labelEditEpoch",
+		"body:JSON.stringify({ref:ref,label:value}),epoch:epoch",
 		"'Authorization':'Bearer '+managementKey",
 	} {
 		if !strings.Contains(dashboardHTML, required) {

@@ -57,7 +57,7 @@ func TestStorePersistsAcrossRestartAndReset(t *testing.T) {
 	if stats.Summary.TotalTokens != 15 || stats.Summary.Requests != 1 {
 		t.Fatalf("persisted stats = %+v", stats.Summary)
 	}
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -277,7 +277,7 @@ func TestDashboardPreferencesPersistAcrossRestartAndStatsReset(t *testing.T) {
 		TimeRangeStart:         "2026-07-01",
 		TimeRangeEnd:           "2026-08-05",
 	}
-	saved, err := store.SaveDashboardPreferences(want)
+	saved, err := store.SaveDashboardPreferences(want, store.StoreEpoch())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func TestDashboardPreferencesPersistAcrossRestartAndStatsReset(t *testing.T) {
 	if err != nil || loaded.RequestPageSize != 50 || loaded.DimensionPageSize != 200 || len(loaded.HiddenDimensionColumns) != 1 || loaded.HiddenDimensionColumns[0] != "provider" || loaded.TimeRangeMode != "custom" || loaded.TokenDisplayMode != "B" || loaded.TimeRangeStart != "2026-07-01" {
 		t.Fatalf("preferences after restart = %+v, %v", loaded, err)
 	}
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err = store.QueryDashboardPreferences()
@@ -314,7 +314,7 @@ func TestDashboardPreferencesUpgradeLegacyTokenDisplayModeOnLoad(t *testing.T) {
 	}
 	legacy := defaultDashboardPreferences()
 	legacy.TokenDisplayMode = legacyTokenDisplayMode
-	if _, err := store.SaveDashboardPreferences(legacy); err != nil {
+	if _, err := store.SaveDashboardPreferences(legacy, store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -333,7 +333,7 @@ func TestDashboardPreferencesUpgradeLegacyTokenDisplayModeOnLoad(t *testing.T) {
 
 	explicit := defaultDashboardPreferences()
 	explicit.TokenDisplayMode = "k"
-	if _, err := store.SaveDashboardPreferences(explicit); err != nil {
+	if _, err := store.SaveDashboardPreferences(explicit, store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -377,7 +377,7 @@ func TestDashboardPreferencesValidation(t *testing.T) {
 	} {
 		value := cloneDashboardPreferences(valid)
 		mutate(&value)
-		if _, err := store.SaveDashboardPreferences(value); err == nil || errs.HTTPStatus(err) != 400 {
+		if _, err := store.SaveDashboardPreferences(value, store.StoreEpoch()); err == nil || errs.HTTPStatus(err) != 400 {
 			t.Fatalf("invalid preferences accepted: %+v, %v", value, err)
 		}
 	}
@@ -465,7 +465,7 @@ func TestModelPricesPersistAcrossRestartAndStatsReset(t *testing.T) {
 	if err != nil || book.SavedAt == nil || !book.SavedAt.Equal(savedAt) {
 		t.Fatalf("saved_at after restart = %+v, %v", book.SavedAt, err)
 	}
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	prices, err = store.QueryModelPrices()
@@ -785,7 +785,7 @@ func TestStorePersistsAndQueriesPerRequestDetails(t *testing.T) {
 	if page.Total != 3 || len(page.Items) != 1 || page.Items[0].Model != "alpha" {
 		t.Fatalf("request details did not survive restart/pagination: %+v", page)
 	}
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	page, err = store.QueryRequests("retention", 0, 100, "")
@@ -1225,7 +1225,7 @@ func TestSchemaThreePricesMigrateAtomically(t *testing.T) {
 	if len(book.SyncSettings.ProviderPriority) == 0 {
 		t.Fatalf("migrated sync settings = %+v", book.SyncSettings)
 	}
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -1306,7 +1306,7 @@ func TestStoreBackupAndRestore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SaveDashboardPreferences(DashboardPreferences{RequestPageSize: 25, DimensionPageSize: 50}); err != nil {
+	if _, err := store.SaveDashboardPreferences(DashboardPreferences{RequestPageSize: 25, DimensionPageSize: 50}, store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1327,7 +1327,7 @@ func TestStoreBackupAndRestore(t *testing.T) {
 	}
 
 	// Mutate live state so restore has something to reverse.
-	if err := store.Reset(); err != nil {
+	if err := store.Reset(store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	stats, err := store.Query("retention")
@@ -1344,7 +1344,7 @@ func TestStoreBackupAndRestore(t *testing.T) {
 		t.Fatalf("read handover lease: %v", err)
 	}
 
-	if err := store.RestoreBackup(backup); err != nil {
+	if err := store.RestoreBackup(backup, store.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1372,7 +1372,7 @@ func TestStoreBackupAndRestore(t *testing.T) {
 	}
 
 	// Invalid payload must leave the live database usable.
-	if err := store.RestoreBackup([]byte("not-a-database")); err == nil {
+	if err := store.RestoreBackup([]byte("not-a-database"), store.StoreEpoch()); err == nil {
 		t.Fatal("expected invalid backup to fail")
 	}
 	stats, err = store.Query("retention")
@@ -1839,7 +1839,7 @@ func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngra
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st2.RestoreBackup(v9Bytes); err != nil {
+	if err := st2.RestoreBackup(v9Bytes, st2.StoreEpoch()); err != nil {
 		t.Fatalf("RestoreBackup(v9) failed: %v", err)
 	}
 	page2, err := st2.QueryRequests("retention", 0, 100, "")

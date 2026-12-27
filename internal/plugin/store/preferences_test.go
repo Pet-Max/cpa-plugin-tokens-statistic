@@ -67,7 +67,7 @@ func TestDashboardPreferencesPersistHealthSection(t *testing.T) {
 		}
 	}()
 
-	saved, err := st.SaveDashboardPreferences(normalized)
+	saved, err := st.SaveDashboardPreferences(normalized, st.StoreEpoch())
 	if err != nil {
 		t.Fatalf("save preferences failed: %v", err)
 	}

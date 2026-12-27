@@ -185,6 +185,14 @@ func TestCompactStatsResourcesShapePagingAndMethods(t *testing.T) {
 	}
 }
 
+// writeHeaders returns JSON headers carrying the store's current epoch, which
+// every write sent through handleManagement has to present.
+func writeHeaders(st *store.Store) http.Header {
+	headers := http.Header{"Content-Type": []string{"application/json"}}
+	headers.Set(StoreEpochHeader, st.StoreEpoch())
+	return headers
+}
+
 func TestManagementStatsAndReset(t *testing.T) {
 	config := testConfig(t)
 	st, err := store.Open(config)
@@ -281,7 +289,7 @@ func TestManagementStatsAndReset(t *testing.T) {
 	if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(response.Body), `"request_page_size":100`) || !strings.Contains(string(response.Body), `"hidden_request_columns":[]`) || !strings.Contains(string(response.Body), `"time_range_mode":"today"`) {
 		t.Fatalf("default preferences response: %+v, %v", response, err)
 	}
-	savePreferencesRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.preferencesPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"request_page_size":50,"dimension_page_size":200,"hidden_request_columns":["source"],"hidden_dimension_columns":["provider"],"time_range_mode":"last_7_days"}`)})
+	savePreferencesRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.preferencesPath, Headers: writeHeaders(st), Body: []byte(`{"request_page_size":50,"dimension_page_size":200,"hidden_request_columns":["source"],"hidden_dimension_columns":["provider"],"time_range_mode":"last_7_days"}`)})
 	response, err = runtime.handleManagement(savePreferencesRequest)
 	if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(response.Body), `"request_page_size":50`) || !strings.Contains(string(response.Body), `"hidden_dimension_columns":["provider"]`) {
 		t.Fatalf("save preferences response: %+v, %v", response, err)
@@ -291,7 +299,7 @@ func TestManagementStatsAndReset(t *testing.T) {
 		t.Fatalf("persisted preferences response: %+v, %v", response, err)
 	}
 
-	savePricesRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPut, Path: runtime.routes.pricesPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"prices":{"m":{"input":2.5,"output":10}}}`)})
+	savePricesRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPut, Path: runtime.routes.pricesPath, Headers: writeHeaders(st), Body: []byte(`{"prices":{"m":{"input":2.5,"output":10}}}`)})
 	response, err = runtime.handleManagement(savePricesRequest)
 	if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(response.Body), `"input":2.5`) || !strings.Contains(string(response.Body), `"saved_at":"`) {
 		t.Fatalf("save prices response: %+v, %v", response, err)
@@ -316,12 +324,12 @@ func TestManagementStatsAndReset(t *testing.T) {
 	}))
 	defer catalogServer.Close()
 	runtime.modelsDevFetcher = &modelsDevFetcher{client: catalogServer.Client(), url: catalogServer.URL}
-	syncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"source":"models.dev","models":["m"]}`)})
+	syncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: writeHeaders(st), Body: []byte(`{"source":"models.dev","models":["m"]}`)})
 	response, err = runtime.handleManagement(syncRequest)
 	if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(response.Body), `"skipped_manual":1`) || !strings.Contains(string(response.Body), `"saved_at":"`) {
 		t.Fatalf("price sync response: %+v, %v", response, err)
 	}
-	invalidPricesRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPut, Path: runtime.routes.pricesPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"prices":{"m":{"input":-1,"output":10}}}`)})
+	invalidPricesRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPut, Path: runtime.routes.pricesPath, Headers: writeHeaders(st), Body: []byte(`{"prices":{"m":{"input":-1,"output":10}}}`)})
 	response, _ = runtime.handleManagement(invalidPricesRequest)
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid prices status = %d body=%s", response.StatusCode, response.Body)
@@ -332,19 +340,19 @@ func TestManagementStatsAndReset(t *testing.T) {
 		`{"prices":{}} {"prices":{}}`,
 		``,
 	} {
-		requestRaw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPut, Path: runtime.routes.pricesPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(body)})
+		requestRaw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPut, Path: runtime.routes.pricesPath, Headers: writeHeaders(st), Body: []byte(body)})
 		response, _ = runtime.handleManagement(requestRaw)
 		if response.StatusCode != http.StatusBadRequest {
 			t.Fatalf("strict prices body %q status = %d body=%s", body, response.StatusCode, response.Body)
 		}
 	}
-	unknownSyncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"source":"models.dev","url":"https://example.com"}`)})
+	unknownSyncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: writeHeaders(st), Body: []byte(`{"source":"models.dev","url":"https://example.com"}`)})
 	response, _ = runtime.handleManagement(unknownSyncRequest)
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown sync field status = %d body=%s", response.StatusCode, response.Body)
 	}
 
-	emptyModelsSyncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"source":"models.dev","models":[]}`)})
+	emptyModelsSyncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: writeHeaders(st), Body: []byte(`{"source":"models.dev","models":[]}`)})
 	response, _ = runtime.handleManagement(emptyModelsSyncRequest)
 	if response.StatusCode != http.StatusBadRequest || !strings.Contains(string(response.Body), "at least one CLIProxyAPI model") {
 		t.Fatalf("empty sync models status = %d body=%s", response.StatusCode, response.Body)
@@ -362,12 +370,12 @@ func TestManagementStatsAndReset(t *testing.T) {
 		t.Fatalf("loose content type status = %d", response.StatusCode)
 	}
 
-	badReset, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.resetPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"confirm":"no"}`)})
+	badReset, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.resetPath, Headers: writeHeaders(st), Body: []byte(`{"confirm":"no"}`)})
 	response, _ = runtime.handleManagement(badReset)
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("bad reset status = %d", response.StatusCode)
 	}
-	goodReset, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.resetPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"confirm":"reset"}`)})
+	goodReset, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.resetPath, Headers: writeHeaders(st), Body: []byte(`{"confirm":"reset"}`)})
 	response, _ = runtime.handleManagement(goodReset)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("good reset status = %d body=%s", response.StatusCode, response.Body)
@@ -391,7 +399,7 @@ func TestSyncModelsDevUsesProvidedCLIModels(t *testing.T) {
 	}))
 	defer server.Close()
 	runtime.modelsDevFetcher = &modelsDevFetcher{client: server.Client(), url: server.URL}
-	response, err := runtime.syncModelsDev(nil, []string{"cli-only"})
+	response, err := runtime.syncModelsDev(st.StoreEpoch(), []string{"cli-only"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +431,7 @@ func TestDashboardPreferencesManagementValidation(t *testing.T) {
 		}
 		return response
 	}
-	jsonHeaders := http.Header{"Content-Type": []string{"application/json"}}
+	jsonHeaders := writeHeaders(st)
 	if response := request(http.MethodPost, http.Header{"Content-Type": []string{"text/plain"}}, []byte(`{}`)); response.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("wrong content type status = %d body=%s", response.StatusCode, response.Body)
 	}
@@ -479,7 +487,7 @@ func TestConcurrentPriceSyncReturnsConflict(t *testing.T) {
 	}))
 	defer server.Close()
 	runtime.modelsDevFetcher = &modelsDevFetcher{client: server.Client(), url: server.URL}
-	raw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"source":"models.dev","models":["m"]}`)})
+	raw, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: writeHeaders(st), Body: []byte(`{"source":"models.dev","models":["m"]}`)})
 	firstDone := make(chan pluginapi.ManagementResponse, 1)
 	go func() {
 		response, _ := runtime.handleManagement(raw)
@@ -525,7 +533,7 @@ func TestStalePriceSyncDoesNotOverwriteNewSettings(t *testing.T) {
 	runtime.modelsDevFetcher = &modelsDevFetcher{client: server.Client(), url: server.URL}
 	done := make(chan error, 1)
 	go func() {
-		_, err := runtime.syncModelsDev(nil, []string{"m"})
+		_, err := runtime.syncModelsDev(st.StoreEpoch(), []string{"m"})
 		done <- err
 	}()
 	<-started
@@ -684,7 +692,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 	if _, err := st.SaveDashboardPreferences(store.DashboardPreferences{
 		RequestPageSize:   25,
 		DimensionPageSize: 50,
-	}); err != nil {
+	}, st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.SaveModelPrices(map[string]store.ModelPrice{
@@ -729,6 +737,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 		Headers: http.Header{
 			"Content-Type":      []string{"application/octet-stream"},
 			"X-Confirm-Restore": []string{"replace"},
+			StoreEpochHeader:    []string{st.StoreEpoch()},
 		},
 	})
 	response, err = runtime.handleManagement(emptyRestore)
@@ -764,6 +773,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 		Headers: http.Header{
 			"Content-Type":      []string{"application/octet-stream"},
 			"X-Confirm-Restore": []string{"replace"},
+			StoreEpochHeader:    []string{st.StoreEpoch()},
 		},
 		Body: []byte("not-a-database"),
 	})
@@ -781,6 +791,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 		Headers: http.Header{
 			"Content-Type":      []string{"application/octet-stream"},
 			"X-Confirm-Restore": []string{"replace"},
+			StoreEpochHeader:    []string{st.StoreEpoch()},
 		},
 		Body: oversizedBody,
 	})
@@ -788,7 +799,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 		t.Fatalf("oversized restore response: %+v, %v", response, err)
 	}
 
-	if err := st.Reset(); err != nil {
+	if err := st.Reset(st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	// Mutate preferences/prices after backup so restore must reintroduce the originals.
@@ -796,7 +807,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 	if _, err := st.SaveDashboardPreferences(store.DashboardPreferences{
 		RequestPageSize:   100,
 		DimensionPageSize: 100,
-	}); err != nil {
+	}, st.StoreEpoch()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.SaveModelPrices(map[string]store.ModelPrice{
@@ -818,6 +829,7 @@ func TestManagementBackupAndRestore(t *testing.T) {
 		Headers: http.Header{
 			"Content-Type":      []string{"application/octet-stream"},
 			"X-Confirm-Restore": []string{"replace"},
+			StoreEpochHeader:    []string{st.StoreEpoch()},
 		},
 		Body: backupBody,
 	})
@@ -927,7 +939,7 @@ func TestDashboardPreferencesManagementSaveRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response := call(http.MethodPost, runtime.routes.preferencesPath, nil, http.Header{"Content-Type": []string{"application/json"}}, body)
+	response := call(http.MethodPost, runtime.routes.preferencesPath, nil, writeHeaders(st), body)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("management preferences save response = %+v body=%s", response, response.Body)
 	}
@@ -937,7 +949,7 @@ func TestDashboardPreferencesManagementSaveRoute(t *testing.T) {
 	}
 
 	invalidBody := []byte(`{"request_page_size":0,"dimension_page_size":50}`)
-	response = call(http.MethodPost, runtime.routes.preferencesPath, nil, http.Header{"Content-Type": []string{"application/json"}}, invalidBody)
+	response = call(http.MethodPost, runtime.routes.preferencesPath, nil, writeHeaders(st), invalidBody)
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid management preferences save response = %+v body=%s", response, response.Body)
 	}
@@ -1013,6 +1025,41 @@ func TestSortGroupStatsEstimatedCostAndPriceSource(t *testing.T) {
 	items = newItems()
 	if err := sortGroupStats(items, "not_a_column", "desc"); err == nil {
 		t.Fatal("unknown sort key must be rejected")
+	}
+}
+
+// The request-model column of the model table sorts on the server for both
+// the page and the export, like every other text column.
+func TestSortGroupStatsResponseModel(t *testing.T) {
+	models := func(items []store.GroupStats) []string {
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			out = append(out, item.Model)
+		}
+		return out
+	}
+	newItems := func() []store.GroupStats {
+		return []store.GroupStats{
+			{Dimensions: store.Dimensions{Model: "m-a", ResponseModel: "zulu"}},
+			{Dimensions: store.Dimensions{Model: "m-b"}},
+			{Dimensions: store.Dimensions{Model: "m-c", ResponseModel: "alpha"}},
+			{Dimensions: store.Dimensions{Model: "m-d", ResponseModel: "mike"}},
+		}
+	}
+	for _, tc := range []struct {
+		direction string
+		want      []string
+	}{
+		{"asc", []string{"m-b", "m-c", "m-d", "m-a"}},
+		{"desc", []string{"m-a", "m-d", "m-c", "m-b"}},
+	} {
+		items := newItems()
+		if err := sortGroupStats(items, "response_model", tc.direction); err != nil {
+			t.Fatalf("response_model %s: %v", tc.direction, err)
+		}
+		if got := models(items); strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("response_model %s order = %v, want %v", tc.direction, got, tc.want)
+		}
 	}
 }
 
@@ -1265,7 +1312,7 @@ func TestManagementSavePricesRevisionCASAndSpecialModelNames(t *testing.T) {
 		raw, _ := json.Marshal(pluginapi.ManagementRequest{
 			Method:  http.MethodPut,
 			Path:    runtime.routes.pricesPath,
-			Headers: http.Header{"Content-Type": []string{"application/json"}},
+			Headers: writeHeaders(st),
 			Body:    []byte(body),
 		})
 		res, handleErr := runtime.handleManagement(raw)

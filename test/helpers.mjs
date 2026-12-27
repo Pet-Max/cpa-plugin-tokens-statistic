@@ -2,10 +2,152 @@
 // same assembled page against this mock host instead of re-implementing the
 // management API surface, so a change to an endpoint shape lands in one place.
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 export async function readDashboardFile(htmlPath) {
   return readFile(htmlPath);
+}
+
+// Name of the header and body field through which the plugin tells which
+// database instance produced a response; every write has to name it back.
+export const STORE_EPOCH_HEADER = 'x-store-epoch';
+export const DEFAULT_PRICE_ENTRY_LIMIT = 10000;
+// The headers of every JSON answer of the plugin: nothing it answers is cached, so two reads of the same
+// address never wait for each other in the browser.
+const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+
+// Mirrors the plugin's price book contract: entry_versions carries one opaque
+// version per model (a digest of the entry's content; updated_at is excluded)
+// and settings_version one version of the matching settings. A digest only has
+// to change when the content changes; its exact value is never asserted.
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonical(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function digest(value) {
+  return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex').slice(0, 16);
+}
+
+function entryVersion(price) {
+  const { updated_at, ...content } = price || {};
+  return digest(content);
+}
+
+function settingsVersion(settings) {
+  const value = settings || {};
+  return digest({
+    provider_priority: value.provider_priority || [],
+    ignored_suffixes: value.ignored_suffixes || [],
+    mappings: value.mappings || [],
+  });
+}
+
+function stampBook(book, epoch) {
+  book.store_epoch = epoch;
+  book.entry_versions = Object.fromEntries(Object.entries(book.prices).map(([model, price]) => [model, entryVersion(price)]));
+  book.settings_version = settingsVersion(book.sync_settings);
+  book.over_entry_limit = Object.keys(book.prices).length > Number(book.entry_limit);
+  return book;
+}
+
+function normalizeBook(raw, epoch, entryLimit) {
+  const value = raw && typeof raw === 'object' ? raw : {};
+  const book = {
+    prices: value.prices && typeof value.prices === 'object' ? { ...value.prices } : {},
+    revision: Number(value.revision || 0),
+    sync_settings: value.sync_settings || { provider_priority: [], ignored_suffixes: [], mappings: [] },
+    last_sync: value.last_sync || null,
+    saved_at: value.saved_at || null,
+    entry_limit: Number(entryLimit || value.entry_limit || DEFAULT_PRICE_ENTRY_LIMIT),
+    over_entry_limit: false,
+    store_epoch: '',
+    entry_versions: {},
+    settings_version: '',
+  };
+  return stampBook(book, epoch);
+}
+
+const EXTENDED_RATE_KEYS = ['cache_creation_5m', 'cache_creation_30m', 'cache_creation_1h', 'cache_creation_12h', 'input_audio', 'output_audio', 'reasoning', 'image_output', 'image_count'];
+const DEFAULT_SYNC_SETTINGS = {
+  provider_priority: ['openai', 'google', 'anthropic'],
+  ignored_suffixes: ['-thinking', '-preview', '-high', '-low', '(thinking)', '(xhigh)', '(high)', '(low)'],
+};
+const positiveRate = (value) => (Number(value) > 0 ? Number(value) : 0);
+// ratesOf keeps the four base rates and the specialized rates that are set; the plugin omits the rest.
+const ratesOf = (source) => {
+  const value = source && typeof source === 'object' ? source : {};
+  const out = { input: Number(value.input || 0), output: Number(value.output || 0), cache_read: Number(value.cache_read || 0), cache_creation: Number(value.cache_creation || 0) };
+  for (const key of EXTENDED_RATE_KEYS) {
+    const rate = positiveRate(value[key]);
+    if (rate) out[key] = rate;
+  }
+  return out;
+};
+const byThreshold = (a, b) => a.threshold - b.threshold;
+
+// serverStoredPrice is what the plugin keeps of a submitted price: the entry normalized and encoded the way the
+// server does it (trimmed, lower-cased tier keys, context tiers sorted by threshold, zero rates and empty
+// schedules left out, as the JSON encoding omits them).
+function serverStoredPrice(raw) {
+  const value = raw && typeof raw === 'object' ? raw : {};
+  const out = ratesOf(value);
+  const tiers = (Array.isArray(value.context_tiers) ? value.context_tiers : []).map((tier) => ({ threshold: Number(tier.threshold), ...ratesOf(tier) })).sort(byThreshold);
+  if (tiers.length) out.context_tiers = tiers;
+  for (const kind of ['service_tiers', 'speed_tiers']) {
+    const schedules = value[kind] && typeof value[kind] === 'object' ? value[kind] : {};
+    const map = {};
+    for (const [rawTier, schedule] of Object.entries(schedules)) {
+      const tier = String(rawTier).trim().toLowerCase();
+      if (!tier) continue;
+      const entry = ratesOf(schedule);
+      const nested = (Array.isArray(schedule.context_tiers) ? schedule.context_tiers : []).map((item) => ({ threshold: Number(item.threshold), ...ratesOf(item) })).sort(byThreshold);
+      if (nested.length) entry.context_tiers = nested;
+      map[tier] = entry;
+    }
+    if (Object.keys(map).length) out[kind] = map;
+  }
+  const mode = String(value.accounting_mode || '').trim();
+  if (mode) out.accounting_mode = mode;
+  return out;
+}
+
+// A reference price that is saved with unchanged numbers keeps its models.dev provenance and its timestamp, as
+// the plugin keeps them; anything else becomes a manual price stamped with the time of the save.
+function storedPrice(previous, submitted) {
+  const entry = serverStoredPrice(submitted);
+  if (previous && previous.source === 'models.dev' && JSON.stringify(serverStoredPrice(previous)) === JSON.stringify(entry)) return { ...previous };
+  return { ...entry, source: 'manual', updated_at: new Date().toISOString() };
+}
+
+const catalogName = (text) => {
+  const parts = String(text).toLowerCase().trim().split('/');
+  return parts[parts.length - 1].trim();
+};
+const unique = (values) => values.filter((value, index) => value && values.indexOf(value) === index);
+
+// serverStoredSettings is what the plugin keeps of submitted matching settings: catalog names trimmed, in lower
+// case, and reduced to the part after the last slash; duplicates dropped; an empty list replaced by the defaults.
+function serverStoredSettings(raw) {
+  const value = raw && typeof raw === 'object' ? raw : {};
+  let priority = (Array.isArray(value.provider_priority) && value.provider_priority.length ? value.provider_priority : DEFAULT_SYNC_SETTINGS.provider_priority).map(catalogName);
+  priority = unique(priority).length ? unique(priority) : DEFAULT_SYNC_SETTINGS.provider_priority.slice();
+  let suffixes = Array.isArray(value.ignored_suffixes) && value.ignored_suffixes.length ? value.ignored_suffixes.map((text) => String(text).toLowerCase().trim()) : DEFAULT_SYNC_SETTINGS.ignored_suffixes.slice();
+  suffixes = unique(suffixes).length ? unique(suffixes) : DEFAULT_SYNC_SETTINGS.ignored_suffixes.slice();
+  const mappings = [], seen = new Set();
+  for (const mapping of Array.isArray(value.mappings) ? value.mappings : []) {
+    const source = catalogName(mapping.source), target = catalogName(mapping.target);
+    if (!source || !target || seen.has(`${source}=${target}`)) continue;
+    seen.add(`${source}=${target}`);
+    mappings.push({ source, target });
+  }
+  return { provider_priority: priority, ignored_suffixes: suffixes, mappings };
 }
 
 // UTC-only health fixture for presentation tests. Local calendar boundaries
@@ -78,6 +220,8 @@ export function defaultFixtures({ model = 'browser-test-model' } = {}) {
       models: [{ model, provider: 'openai', requests: 2, input_tokens: 10, output_tokens: 20, total_tokens: 30 }],
       all_models: [model],
       sources: [],
+      api_keys: [],
+      has_untitled_model: false,
       bucket_seconds: 86400,
     },
     statsTrends: {
@@ -138,6 +282,8 @@ export function defaultFixtures({ model = 'browser-test-model' } = {}) {
     },
     costs: { summary: { requests: 1, priced_requests: 0, unpriced_requests: 1 }, models: [], price_book_revision: 0 },
     priceBook: { prices: {}, revision: 0, sync_settings: { provider_priority: [], ignored_suffixes: [], mappings: [] } },
+    // models.dev reference prices by model, for POST /prices/sync (batch and op:"restore").
+    referencePrices: {},
     exchangeRate: null,
     modelsCatalog: null,
   };
@@ -146,33 +292,61 @@ export function defaultFixtures({ model = 'browser-test-model' } = {}) {
 // Starts the mock host for one scenario. Behaviour knobs:
 //   denyKeys            Bearer keys rejected with 401 (auth-gate scenarios).
 //   apiKeyInfoDelayMs   Delays /api-key-info to reproduce late tracking state.
+//   priceEntryLimit     Entry limit the price book enforces for op:"set".
 //   capture             Optional object; the helper pushes parsed bodies into
-//                       capture.putPrices / capture.postSync / capture.postPreferences.
+//                       capture.putPrices / capture.postSync / capture.postPreferences
+//                       / capture.putLabels.
 //   rawHandler          Optional (request, response, url) => bool; runs before
 //                       the standard endpoints and returns true when handled —
 //                       for binary or destructive-operation endpoints (backup,
 //                       restore, reset). Combine with the returned
 //                       updateFixtures(patch) to swap served data mid-scenario.
-// PUT /prices and POST /prices/sync mutate the served in-memory price book
-// (bumping revision by +1).
+// Database instance contract: every management response names the current
+// X-Store-Epoch, and every write (PUT /prices, POST /prices/sync, POST
+// /preferences, PUT /api-key-labels) must send it back; a missing or stale
+// value is refused with 409 {code:"store_epoch_mismatch"}. rotateEpoch()
+// stands in for a restore, reset, or reconfiguration elsewhere.
+// Price writes follow the plugin's single-entry contract: op:"set"/"delete"
+// carry expected_entry_version, op:"settings" carries expected_settings_version,
+// POST /prices/sync with op:"restore" carries both; a mismatch answers 409
+// with the plugin's code, an unknown reference price 422
+// reference_price_unmatched. A whole-book PUT (prices + expected_revision)
+// is still accepted. PUT /prices and POST /prices/sync answer with the stored
+// book and bump its revision by +1. A saved entry or settings are stored the
+// way the plugin stores them: normalized as the server normalizes them, an
+// untouched reference price keeping its provenance (storedPrice,
+// serverStoredSettings).
+// Panel fixtures whose price_book_revision is 0 or absent report the live
+// revision; a scenario pins a non-zero value to describe skew.
 // Returns { ready, resourceBase, managementBase, close, lastAuthHeader,
-// resetLastAuthHeader, exchangeRateRequested, updateFixtures }.
-export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defaultFixtures(), denyKeys = [], apiKeyInfoDelayMs = 0, capture = null, rawHandler = null }) {
+// resetLastAuthHeader, exchangeRateRequested, updateFixtures, rotateEpoch,
+// storeEpoch, book, writeEpochs, reply }.
+export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defaultFixtures(), denyKeys = [], apiKeyInfoDelayMs = 0, priceEntryLimit = 0, capture = null, rawHandler = null }) {
   const fx = { ...defaultFixtures(), ...fixtures };
   const resourceBase = `/v0/resource/plugins/${pluginId}`;
   const managementBase = `/v0/management/plugins/${pluginId}`;
-  let liveBook = { ...fx.priceBook };
+  let epochSequence = 1;
+  let storeEpoch = `store-epoch-${epochSequence}`;
+  let liveBook = normalizeBook(fx.priceBook, storeEpoch, priceEntryLimit || fx.priceEntryLimit);
+  let liveLabels = labelsOf(fx.apiKeyInfo);
   let exchangeRateRequested = false;
   let lastAuthHeader = '';
+  const writeEpochs = [];
+
+  const commitBook = () => {
+    liveBook.revision = Number(liveBook.revision || 0) + 1;
+    liveBook = stampBook(liveBook, storeEpoch);
+  };
 
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
-    const sendJSON = (value) => {
-      response.writeHead(200, { 'content-type': 'application/json' });
+    const sendJSON = (value, status = 200) => {
+      response.writeHead(status, { ...JSON_HEADERS, [STORE_EPOCH_HEADER]: storeEpoch });
       response.end(JSON.stringify(value));
     };
+    const rejectCode = (status, code, message) => sendJSON({ error: message, code }, status);
     const rejectUnauthorized = () => {
-      response.writeHead(401, { 'content-type': 'application/json' });
+      response.writeHead(401, JSON_HEADERS);
       response.end(JSON.stringify({ error: 'invalid management key' }));
     };
     const readBody = async () => {
@@ -185,6 +359,16 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
         return {};
       }
     };
+    // A write names the database instance it was prepared for.
+    const epochAccepted = (path) => {
+      writeEpochs.push({ path, epoch: request.headers[STORE_EPOCH_HEADER] ?? null });
+      if (request.headers[STORE_EPOCH_HEADER] === storeEpoch) return true;
+      rejectCode(409, 'store_epoch_mismatch', 'the statistics store was replaced; reload the page');
+      return false;
+    };
+    const panel = (value) => (value && typeof value === 'object' && !Number(value.price_book_revision) && Number(liveBook.revision)
+      ? { ...value, price_book_revision: Number(liveBook.revision) }
+      : value);
 
     if (rawHandler && rawHandler(request, response, url) === true) {
       return;
@@ -204,17 +388,36 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
     }
     if (url.pathname === `${managementBase}/api-key-info`) {
       if (fx.apiKeyInfo === 'no-response') return;
+      const payload = fx.apiKeyInfo && typeof fx.apiKeyInfo === 'object' ? { ...fx.apiKeyInfo, api_key_labels: { ...liveLabels } } : fx.apiKeyInfo;
       if (apiKeyInfoDelayMs > 0) {
-        setTimeout(() => sendJSON(fx.apiKeyInfo), apiKeyInfoDelayMs);
+        setTimeout(() => sendJSON(payload), apiKeyInfoDelayMs);
       } else {
-        sendJSON(fx.apiKeyInfo);
+        sendJSON(payload);
       }
+      return;
+    }
+    if (url.pathname === `${managementBase}/api-key-labels` && request.method === 'PUT') {
+      readBody().then((posted) => {
+        if (capture) capture.putLabels.push(posted);
+        if (!epochAccepted(url.pathname)) return;
+        // A label can only be stored for a key the statistics still retain.
+        const known = new Set(((fx.statsInitial && fx.statsInitial.api_keys) || []).map((item) => item && item.ref).filter(Boolean));
+        const ref = known.has(posted.ref) ? posted.ref : null;
+        if (!ref) {
+          rejectCode(404, 'api_key_label_not_found', 'api key ref is not present in retained data');
+          return;
+        }
+        if (posted.label) liveLabels[ref] = posted.label;
+        else delete liveLabels[ref];
+        sendJSON({ saved: true, ref, label: posted.label || '' });
+      });
       return;
     }
     if (url.pathname === `${managementBase}/preferences`) {
       if (request.method === 'POST') {
         readBody().then((posted) => {
           if (capture) capture.postPreferences.push(posted);
+          if (!epochAccepted(url.pathname)) return;
           if (typeof fx.preferencesPost === 'function') {
             sendJSON(fx.preferencesPost(posted));
             return;
@@ -233,17 +436,17 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
     }
     if (url.pathname === `${managementBase}/stats/initial`) {
       if (fx.statsInitial === 'no-response') return;
-      sendJSON(fx.statsInitial);
+      sendJSON(panel(fx.statsInitial));
       return;
     }
     if (url.pathname === `${managementBase}/stats/trends`) {
       if (fx.statsTrends === 'no-response') return;
-      sendJSON(fx.statsTrends);
+      sendJSON(panel(fx.statsTrends));
       return;
     }
     if (url.pathname === `${managementBase}/stats/groups`) {
       if (fx.statsGroups === 'no-response') return;
-      sendJSON(fx.statsGroups);
+      sendJSON(panel(fx.statsGroups));
       return;
     }
     if (url.pathname === `${managementBase}/export`) {
@@ -253,23 +456,58 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
     }
     if (url.pathname === `${managementBase}/requests`) {
       if (fx.requests === 'no-response') return;
-      sendJSON(fx.requests);
+      sendJSON(panel(fx.requests));
       return;
     }
     if (url.pathname === `${managementBase}/costs`) {
       if (fx.costs === 'no-response') return;
-      sendJSON(fx.costs);
+      sendJSON(panel(fx.costs));
       return;
     }
     if (url.pathname === `${managementBase}/prices` && request.method === 'PUT') {
       readBody().then((posted) => {
         if (capture) capture.putPrices.push(posted);
-        if (posted.expected_revision !== undefined && Number(posted.expected_revision) !== Number(liveBook.revision || 0)) {
-          response.writeHead(409, { 'content-type': 'application/json' });
-          response.end(JSON.stringify({ error: `model prices changed before save (expected revision ${posted.expected_revision}, current ${liveBook.revision || 0})` }));
+        if (!epochAccepted(url.pathname)) return;
+        if (posted.op === 'set' || posted.op === 'delete') {
+          const known = Object.prototype.hasOwnProperty.call(liveBook.prices, posted.model);
+          if ((posted.expected_entry_version ?? '') !== (known ? liveBook.entry_versions[posted.model] : '')) {
+            rejectCode(409, 'price_entry_conflict', `the price of ${posted.model} changed before save`);
+            return;
+          }
+          if (posted.op === 'set') {
+            if (!known && Object.keys(liveBook.prices).length >= Number(liveBook.entry_limit)) {
+              rejectCode(409, 'price_book_capacity', `the price book holds at most ${liveBook.entry_limit} entries`);
+              return;
+            }
+            liveBook.prices = { ...liveBook.prices, [posted.model]: storedPrice(known ? liveBook.prices[posted.model] : null, posted.price) };
+          } else {
+            const { [posted.model]: removed, ...rest } = liveBook.prices;
+            void removed;
+            liveBook.prices = rest;
+          }
+          commitBook();
+          sendJSON(liveBook);
           return;
         }
-        liveBook = { prices: posted.prices ?? {}, revision: Number(liveBook.revision || 0) + 1, sync_settings: liveBook.sync_settings, last_sync: liveBook.last_sync };
+        if (posted.op === 'settings') {
+          if (posted.expected_settings_version !== liveBook.settings_version) {
+            rejectCode(409, 'sync_settings_conflict', 'the matching settings changed before save');
+            return;
+          }
+          liveBook.sync_settings = serverStoredSettings(posted.sync_settings);
+          commitBook();
+          sendJSON(liveBook);
+          return;
+        }
+        if (posted.op !== undefined) {
+          sendJSON({ error: 'invalid model prices JSON' }, 400);
+          return;
+        }
+        if (posted.expected_revision !== undefined && Number(posted.expected_revision) !== Number(liveBook.revision || 0)) {
+          rejectCode(409, 'price_revision_conflict', `model prices changed before save (expected revision ${posted.expected_revision}, current ${liveBook.revision || 0})`);
+          return;
+        }
+        liveBook = normalizeBook({ ...liveBook, prices: posted.prices ?? {}, sync_settings: posted.sync_settings ?? liveBook.sync_settings, revision: Number(liveBook.revision || 0) + 1 }, storeEpoch, priceEntryLimit || fx.priceEntryLimit);
         sendJSON(liveBook);
       });
       return;
@@ -277,7 +515,41 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
     if (url.pathname === `${managementBase}/prices/sync` && request.method === 'POST') {
       readBody().then((posted) => {
         if (capture) capture.postSync.push(posted);
-        liveBook = { ...liveBook, revision: Number(liveBook.revision || 0) + 1 };
+        if (!epochAccepted(url.pathname)) return;
+        if (posted.op === 'restore') {
+          if ((posted.expected_entry_version ?? '') !== (liveBook.entry_versions[posted.model] || '')) {
+            rejectCode(409, 'price_entry_conflict', `the price of ${posted.model} changed before the restore`);
+            return;
+          }
+          if (posted.expected_settings_version !== liveBook.settings_version) {
+            rejectCode(409, 'sync_settings_conflict', 'the matching settings changed before the restore');
+            return;
+          }
+          const reference = (fx.referencePrices || {})[posted.model];
+          if (!reference) {
+            rejectCode(422, 'reference_price_unmatched', `models.dev has no price for ${posted.model}`);
+            return;
+          }
+          liveBook.prices = { ...liveBook.prices, [posted.model]: { ...serverStoredPrice(reference), source: 'models.dev', catalog_provider: reference.catalog_provider || '', catalog_model: reference.catalog_model || '', updated_at: new Date().toISOString() } };
+          commitBook();
+          sendJSON(liveBook);
+          return;
+        }
+        if (posted.op !== undefined) {
+          sendJSON({ error: 'invalid model price synchronization JSON' }, 400);
+          return;
+        }
+        if (posted.expected_revision !== undefined && Number(posted.expected_revision) !== Number(liveBook.revision || 0)) {
+          rejectCode(409, 'price_revision_conflict', `model prices changed before synchronization (expected revision ${posted.expected_revision}, current ${liveBook.revision || 0})`);
+          return;
+        }
+        // Batch synchronization keeps prices that were edited by hand: only a missing or models.dev entry takes the reference price.
+        for (const model of posted.models || []) {
+          const reference = (fx.referencePrices || {})[model];
+          if (!reference || (liveBook.prices[model] && liveBook.prices[model].source !== 'models.dev')) continue;
+          liveBook.prices = { ...liveBook.prices, [model]: { ...serverStoredPrice(reference), source: 'models.dev', catalog_provider: reference.catalog_provider || '', catalog_model: reference.catalog_model || '', updated_at: new Date().toISOString() } };
+        }
+        commitBook();
         sendJSON(liveBook);
       });
       return;
@@ -293,7 +565,8 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
       return;
     }
     if (url.pathname === '/v1/models') {
-      sendJSON(fx.modelsCatalog ?? {});
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(fx.modelsCatalog ?? {}));
       return;
     }
     sendJSON({});
@@ -317,8 +590,32 @@ export function startDashboardServer({ dashboardHTML, pluginId, fixtures = defau
     lastAuthHeader: () => lastAuthHeader,
     resetLastAuthHeader: () => { lastAuthHeader = ''; },
     exchangeRateRequested: () => exchangeRateRequested,
-    updateFixtures: (patch) => { Object.assign(fx, patch); },
+    updateFixtures: (patch) => {
+      Object.assign(fx, patch);
+      if (patch.apiKeyInfo && typeof patch.apiKeyInfo === 'object') liveLabels = labelsOf(patch.apiKeyInfo);
+    },
+    // Stands in for a database instance that was restored, reset, or reconfigured elsewhere.
+    rotateEpoch: () => {
+      epochSequence += 1;
+      storeEpoch = `store-epoch-${epochSequence}`;
+      liveBook = stampBook(liveBook, storeEpoch);
+      return storeEpoch;
+    },
+    storeEpoch: () => storeEpoch,
+    book: () => liveBook,
+    // Replaces the served price book wholesale (a restored database) without touching its revision.
+    setBook: (raw) => { liveBook = normalizeBook(raw, storeEpoch, priceEntryLimit || fx.priceEntryLimit); },
+    writeEpochs: () => writeEpochs.slice(),
+    // For raw handlers: answers a management request the way the standard endpoints do (JSON body, current X-Store-Epoch).
+    reply: (response, value, status = 200) => {
+      response.writeHead(status, { ...JSON_HEADERS, [STORE_EPOCH_HEADER]: storeEpoch });
+      response.end(JSON.stringify(value));
+    },
   };
+}
+
+function labelsOf(apiKeyInfo) {
+  return apiKeyInfo && typeof apiKeyInfo === 'object' ? { ...(apiKeyInfo.api_key_labels || {}) } : {};
 }
 
 // Standard success-path authentication: fill the key, submit, wait for the

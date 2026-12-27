@@ -58,7 +58,7 @@ func TestDashboardUsesBoundedSafeRendering(t *testing.T) {
 		"getComputedStyle(parentRoot).getPropertyValue('--bg-secondary')",
 		"window.frameElement.style.backgroundColor=background",
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard missing %q", required)
 		}
 	}
@@ -250,7 +250,7 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`async function downloadBackup()`,
 		`function restoreBackup()`,
 		`async function confirmAndRestore(file)`,
-		`if(file.size > 64*1024*1024){text('error',t('backup.fileTooLarge'));return;}`,
+		`if(file.size>64*1024*1024){text('error',t('backup.fileTooLarge'));return;}`,
 		`selectedSource=''`,
 		`renderSourceOptions([])`,
 		`await loadDashboardPreferences()`,
@@ -278,7 +278,7 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`Math.floor(plotW/85)`,
 		`id="requestRows"`,
 		`var requestsURL=managementBase+'/requests'`,
-		`async function loadRequests()`,
+		`async function loadRequests(round)`,
 		`id="requestPrev"`,
 		`id="requestNext"`,
 		`id="requestPageSize"`,
@@ -287,7 +287,7 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`id="requestResultFilter"`,
 		`function renderRequestFilters()`,
 		`requestSourceFilter=''`,
-		`params.set('model',serverModelParam(requestModelFilter))`,
+		`applyModelFilter(params,'model',requestModelFilter)`,
 		`params.set('source',requestSourceFilter)`,
 		`params.set('result',requestResultFilter)`,
 		`requestLimit=Math.max(1,Math.min(500`,
@@ -322,7 +322,7 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`keepalive:true`,
 		`window.addEventListener('pagehide'`,
 		`loadDashboardPreferences().catch(function(error)`,
-		`function loadGroups(sequence,query)`,
+		`function loadGroups(sequence,query,round)`,
 		`var statsGroupsURL=managementBase+'/stats/groups'`,
 		`params.set('offset',String(dimensionOffset))`,
 		`params.set('sort',dimensionSortKey)`,
@@ -333,7 +333,7 @@ func TestDashboardIncludesInteractiveAnalyticsFeatures(t *testing.T) {
 		`首字`,
 		`缓存命中`,
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard missing analytics feature %q", required)
 		}
 	}
@@ -349,9 +349,9 @@ func TestDashboardCacheRateUsesAccountingAwareDenominator(t *testing.T) {
 		`item.cacheRate=item.denominator>0?Math.min(100,item.read/item.denominator*100):null;`,
 		`function cacheKindSums(groups){`,
 		`kindSums.read/kindSums.denominator*100`,
-		`function analysisModelKind(name){var rows=modelRows();for(var i=0;i<rows.length;i++){if(modelName(rows[i].model)===name)return cacheAccountingKind(rows[i]);}return null;}`,
+		`function analysisModelKind(name){var rows=modelRows();for(var i=0;i<rows.length;i++){if(modelIdentity(rows[i].model)===name)return cacheAccountingKind(rows[i]);}return null;}`,
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard missing accounting-aware cache rate contract %q", required)
 		}
 	}
@@ -379,7 +379,7 @@ func TestDashboardAnalysisKeepsContinuousTimeBuckets(t *testing.T) {
 
 func TestDashboardRefreshPreservesTrendZoom(t *testing.T) {
 	html := dashboardHTML
-	if !strings.Contains(html, "function startTimer(){if(refreshTimer)clearInterval(refreshTimer);refreshTimer=setInterval(function(){backgroundTick=true;load().catch") {
+	if !dashboardHas(html, "function startTimer(){if(refreshTimer)clearInterval(refreshTimer);refreshTimer=setInterval(pollTick,15000);}") || !dashboardHas(html, "function pollTick(){if(storeStale||lifecycleBusy||pricingBusy||activeRounds.size)return;backgroundLoad=true;load()") {
 		t.Fatal("dashboard must retain its automatic refresh path")
 	}
 	if strings.Contains(html, "if(costLoadError)text('error',t('error.costUnavailable',{message:costLoadError}));resetTrendZooms();renderRequestFilters()") {
@@ -391,10 +391,10 @@ func TestDashboardRefreshPreservesTrendZoom(t *testing.T) {
 		"if(backgroundTick)return;",
 		"if(!backgroundTick){document.getElementById('dimensionPrev').disabled=true;",
 		"if(!backgroundTick){document.getElementById('requestPrev').disabled=true;",
-		"var signature=dimensionOffset+'|'+dimensionLimit+'|'+dimensionTotal+'|'+JSON.stringify(page);",
+		"var signature=displaySignature()+'|'+dimensionOffset+'|'+dimensionLimit+'|'+dimensionTotal+'|'+dimensionSortKey+'|'+dimensionSortDirection+'|'+visibleDimensionColumns().map(function(column){return column.key;}).join(',')+'|'+JSON.stringify(page);",
 		"document.getElementById('granularity').addEventListener('change',handleGranularityChange)",
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard must still reset both trend zooms when their data scope changes: %q", required)
 		}
 	}
@@ -408,7 +408,7 @@ func TestDashboardRefreshRetainsMatchingCostSnapshot(t *testing.T) {
 		"costScope=currentScope;costPending=false;costLoadError='';render(currentData,costs);",
 		"costLoadError=error.message;render(currentData,retainedCosts);",
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard refresh must retain matching cost data until its replacement arrives: %q", required)
 		}
 	}
@@ -416,7 +416,7 @@ func TestDashboardRefreshRetainsMatchingCostSnapshot(t *testing.T) {
 
 func TestDashboardRefreshHasSingleCostStateOwner(t *testing.T) {
 	for _, required := range []string{"var retainedCosts=costScope===currentScope?currentCosts:null;costPending=true;", "costSequence!==costLoadSequence", "status.costRefreshing", "status.costRefreshFailed"} {
-		if !strings.Contains(dashboardHTML, required) {
+		if !dashboardHas(dashboardHTML, required) {
 			t.Fatalf("missing refresh guard: %s", required)
 		}
 	}
@@ -806,8 +806,10 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`mappings`,
 		`last_sync`,
 		`source:'models.dev'`,
-		`api(savePricesURL,{method:'PUT',headers:{'Content-Type':'application/json','Authorization':'Bearer '+managementKey},body:JSON.stringify({prices:next,sync_settings:settings,expected_revision:priceBookRevision})`,
-		`api(syncPricesURL,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+managementKey},body:JSON.stringify({source:'models.dev',models:models,sync_settings:settings})`,
+		`var body={op:entry?'set':'delete',model:name,expected_entry_version:operation.version};`,
+		`if(entry)body.price=entry;`,
+		`var book=await api(savePricesURL,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),epoch:operation.epoch});`,
+		`var book=await api(syncPricesURL,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+managementKey},body:JSON.stringify({source:'models.dev',models:models}),timeout:25000,epoch:storeEpoch});`,
 		`value*Number(exchangeRate.rate||0)`,
 		`formatTokenTotal(summary.total_tokens)`,
 		`await Promise.all([loadGroups(statsSeq,query),loadRequests()].map`,
@@ -832,12 +834,12 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`function syncEditTierFields()`,
 		`priceEditCurrent=''`,
 		`t('pricing.editTitle')`,
-		`function restorePriceEntry(name)`,
+		`function restorePriceEntry(name,snap)`,
 		`restore-cell`,
 		`t('pricing.restoreConfirm'`,
-		`function savePriceEntry(name,entry)`,
-		`savePriceEntry(name,null)`,
-		`delete next[name]`,
+		`function savePriceEntry(name,entry,version)`,
+		`savePriceEntry(name,null,snap)`,
+		`op:entry?'set':'delete'`,
 		`clearCLIModelState()`,
 		`id="providerPriority"`,
 		`id="ignoredSuffixes"`,
@@ -848,7 +850,7 @@ func TestDashboardUsesExactBackendCostsAndPricingSync(t *testing.T) {
 		`t('pricing.syncingCatalog')`,
 		`t('pricing.syncFailed'`,
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard missing exact-cost/pricing contract %q", required)
 		}
 	}
@@ -1095,15 +1097,16 @@ func TestDashboardSinglePageManagementAuth(t *testing.T) {
 
 func TestDashboardAuthGateContract(t *testing.T) {
 	start := strings.Index(dashboardHTML, "async function api(url,options){")
-	end := strings.Index(dashboardHTML, "finally{clearTimeout(timer);}}")
+	end := strings.Index(dashboardHTML, "function staleStoreError(){")
 	if start < 0 || end < 0 || end < start {
 		t.Fatal("api() function not found in dashboard script")
 	}
 	body := dashboardHTML[start:end]
-	guard := strings.Index(body, "if(!managementKey&&String(url).indexOf(managementBase)===0)throw authError(t('gate.required'));")
-	sentKey := strings.Index(body, "var sentKey=Boolean(managementKey);var response=await fetch(url,opts);")
-	timer := strings.Index(body, "setTimeout(function(){controller.abort();},timeout)")
-	if guard < 0 || sentKey < 0 || timer < 0 {
+	managed := strings.Index(body, "managed=String(url).indexOf(managementBase)===0")
+	guard := strings.Index(body, "if(!managementKey&&managed)throw authError(t('gate.required'));")
+	sentKey := strings.Index(body, "var sentKeyValue=managementKey;")
+	timer := strings.Index(body, "var timer=setTimeout(function(){")
+	if managed < 0 || guard < 0 || sentKey < 0 || timer < 0 {
 		t.Fatal("api() must contain the no-key guard, capture whether a key was sent before the fetch, and start the abort timer")
 	}
 	if guard > timer {
@@ -1111,13 +1114,20 @@ func TestDashboardAuthGateContract(t *testing.T) {
 	}
 	for _, required := range []string{
 		"if(response.status===401||response.status===403)",
-		"var failedKey=managementKey;var centerKey=decodeCliProxyAuth(true);forgetStoredKeys();managementKey='';",
+		// An answer for a key the page has already replaced must not end the session in use.
+		"if(managed&&managementKey!==sentKeyValue)throw authError(t('gate.invalid'));",
+		"var failedKey=sentKeyValue;",
+		"var centerKey=decodeCliProxyAuth(true);",
+		"forgetStoredKeys();",
+		"managementKey='';",
 		"if(failedKey&&centerKey&&failedKey===centerKey){try{sessionStorage.setItem('tokens-statistic-center-rejected',centerKey);}catch(_error){}}",
-		"var centerRejected=centerKey&&sessionStorage.getItem('tokens-statistic-center-rejected')===centerKey;showAuth(sentKey?(centerRejected?t('gate.centerInvalid'):t('gate.invalid')):t('gate.required'),true);",
-		"throw authError(sentKey?t('gate.invalid'):t('gate.required'));",
-		"if(response.status===404){showAuth(t('gate.notFound'),true);throw authError(t('gate.notFound'));}",
+		"var centerRejected=centerKey&&sessionStorage.getItem('tokens-statistic-center-rejected')===centerKey;",
+		"showAuth(failedKey?(centerRejected?t('gate.centerInvalid'):t('gate.invalid')):t('gate.required'),true);",
+		"throw authError(failedKey?t('gate.invalid'):t('gate.required'));",
+		// A 404 that carries one of the plugin's codes is a business answer; only a 404 without one means the plugin is not there.
+		"if(response.status===404&&!(payload&&payload.code)){showAuth(t('gate.notFound'),true);throw authError(t('gate.notFound'));}",
 	} {
-		if !strings.Contains(body, required) {
+		if !dashboardHas(body, required) {
 			t.Fatalf("api() must classify 401/403 as an auth failure (recording a rejected center credential), guide on 404, and return to the auth page: missing %q", required)
 		}
 	}
@@ -1128,7 +1138,8 @@ func TestDashboardAuthGateContract(t *testing.T) {
 		"managementKey=sessionStorage.getItem('tokens-statistic-key')||readRememberedKey()||decodeCliProxyAuth()||'';if(managementKey)startDashboard();else showAuth();",
 		"function showAuth(message,isError){if(refreshTimer){clearInterval(refreshTimer);refreshTimer=null;}",
 		"if(!key){authMessage(t('gate.required'),true);return;}",
-		"api(managementBase+'/preferences').then(function(){hideAuth();startDashboard();})",
+		"api(managementBase+'/preferences',{onStoreEpoch:function(seen){authEpoch=seen;}}).then(function(){",
+		"hideAuth();startDashboard();",
 		"authMessage(error&&error.isAuthError?t('gate.invalid'):t('gate.network'),true)",
 		"#appView.hidden{display:none!important}",
 	} {
@@ -1272,11 +1283,15 @@ func TestDashboardDimensionSortInstantFeedback(t *testing.T) {
 		t.Fatal("setDimensionSort must update the sort arrows before the server round trip so the click is acknowledged instantly")
 	}
 	lgStart := strings.Index(dashboardHTML, "function setDimensionTableLoading(loading){")
-	lgEnd := strings.Index(dashboardHTML, "function loadGroups(sequence,query){")
-	if lgStart < 0 || lgEnd < 0 || lgEnd < lgStart {
-		t.Fatal("setDimensionTableLoading() helper not found before loadGroups")
+	lgEnd := strings.Index(dashboardHTML, "function loadGroups(sequence,query,round){")
+	if lgStart < 0 || lgEnd < 0 {
+		t.Fatal("setDimensionTableLoading() helper or loadGroups() not found")
 	}
-	helper := dashboardHTML[lgStart:lgEnd]
+	helperEnd := strings.Index(dashboardHTML[lgStart:], "\n}")
+	if helperEnd < 0 {
+		t.Fatal("setDimensionTableLoading() helper has no end")
+	}
+	helper := dashboardHTML[lgStart : lgStart+helperEnd]
 	for _, required := range []string{
 		"table.classList.toggle('is-loading',!!loading)",
 		"table.setAttribute('aria-busy','true')",
@@ -1291,7 +1306,7 @@ func TestDashboardDimensionSortInstantFeedback(t *testing.T) {
 		"dimensionLoadPending++;setDimensionTableLoading(true);",
 		".finally(function(){dimensionLoadPending=Math.max(0,dimensionLoadPending-1);if(!dimensionLoadPending)setDimensionTableLoading(false);})",
 	} {
-		if !strings.Contains(loadBody, required) {
+		if !dashboardHas(loadBody, required) {
 			t.Fatalf("loadGroups must show the loading state while the groups request is in flight and clear it afterwards: missing %q", required)
 		}
 	}
@@ -1489,7 +1504,7 @@ func TestDashboardChartAccessibilityIsKeyboardOperable(t *testing.T) {
 		"chart.addEventListener('focusin',function(event){var point=pointAt(event.target);if(point){active=point;showAnalysisTooltip(event,point);}});",
 		"chart.addEventListener('focusout',function(){if(active){active=null;hideTooltip();}});",
 		"if(event.key==='Enter'||event.key===' ')",
-		"event.preventDefault();selectModel(modelName(group.model));",
+		"event.preventDefault();selectModel(modelIdentity(group.model));",
 		"td.classList.add('model-cell')",
 		"td.setAttribute('role','button')",
 		`data-i18n-aria="trend.zoomOut.title"`,
@@ -1498,7 +1513,7 @@ func TestDashboardChartAccessibilityIsKeyboardOperable(t *testing.T) {
 		`class="series-key-button"`,
 		`aria-pressed="true"`,
 	} {
-		if !strings.Contains(html, required) {
+		if !dashboardHas(html, required) {
 			t.Fatalf("dashboard missing interactive chart accessibility behavior %q", required)
 		}
 	}
@@ -1755,7 +1770,7 @@ func TestDashboardPricingLastSavedContract(t *testing.T) {
 	// grouped into two desktop rows (flattened on mobile) with server-backed last-sync
 	// and last-saved chips that refresh immediately on save.
 	required := []string{
-		`<div class="pricing-tags"><div class="pricing-tags-row"><span id="priceRevision" class="tag plain">Price book version: #—</span><span id="priceCoverageStatus" class="tag plain" data-i18n="pricing.coverageWaiting">Price coverage: waiting for cost data</span><span id="lastSyncSummaryStatus" class="tag plain" hidden></span></div><div class="pricing-tags-row"><span id="lastSyncStatus" class="tag plain" data-i18n="pricing.lastSync">Not synchronized with models.dev</span><span id="lastSaveStatus" class="tag plain" data-i18n="pricing.lastSavedNone">Never saved</span><span id="missingPriceStatus" class="tag plain" hidden></span></div></div>`,
+		`<div class="pricing-tags"><div class="pricing-tags-row"><span id="priceRevision" class="tag plain">Price book version: #—</span><span id="priceCoverageStatus" class="tag plain" data-i18n="pricing.coverageWaiting">Price coverage: waiting for cost data</span><span id="lastSyncSummaryStatus" class="tag plain" hidden></span></div><div class="pricing-tags-row"><span id="lastSyncStatus" class="tag plain" data-i18n="pricing.lastSync">Not synchronized with models.dev</span><span id="lastSaveStatus" class="tag plain" data-i18n="pricing.lastSavedNone">Never saved</span><span id="missingPriceStatus" class="tag plain" hidden></span><span id="priceLimitStatus" class="tag warn" hidden></span></div></div>`,
 		"lastSync=null,lastSaved=null",
 		"lastSaved=book.saved_at?new Date(book.saved_at):null;",
 		".pricing-toast{position:fixed;top:64px;left:50%;transform:translate(-50%,-8px);",
@@ -1774,7 +1789,7 @@ func TestDashboardPricingLastSavedContract(t *testing.T) {
 		"void pricingDialog.offsetWidth;",
 	}
 	for _, item := range required {
-		if !strings.Contains(dashboardHTML, item) {
+		if !dashboardHas(dashboardHTML, item) {
 			t.Fatalf("dashboard missing last-saved contract %q", item)
 		}
 	}
@@ -2048,8 +2063,13 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 		}
 		for _, headerKey := range []string{"export.csvHeaders", "export.modelCsvHeaders"} {
 			columns := strings.Split(catalog[headerKey], ",")
-			if len(columns) != 28 {
-				t.Fatalf("locale %s %s has %d columns, want 28", code, headerKey, len(columns))
+			want := 28
+			if headerKey == "export.modelCsvHeaders" {
+				// The model details end with the anonymous API key code.
+				want = 29
+			}
+			if len(columns) != want {
+				t.Fatalf("locale %s %s has %d columns, want %d", code, headerKey, len(columns), want)
 			}
 			for _, usd := range []string{"Input USD", "Output USD", "Cache Read USD", "Cache Creation USD", "Total USD"} {
 				found := false
@@ -2100,7 +2120,7 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 	// Guard translateRawResult and its call sites so Simplified-Chinese
 	// backend result literals stay mapped through the locale catalog.
 	for _, required := range []string{
-		"function translateRawResult(raw,failed)",
+		"function translateRawResult(raw,failed,translate)",
 		`/^失败`,
 		"translateRawResult(item.result,item.failed)",
 		"case 'result':return translateRawResult(item.result,item.failed);",
@@ -2109,7 +2129,7 @@ func TestDashboardLocalesCatalog(t *testing.T) {
 			t.Fatalf("dashboardHTML missing translateRawResult coverage %q", required)
 		}
 	}
-	if !strings.Contains(dashboardHTML, "translateRawResult(record.result,record.failed)") {
+	if !strings.Contains(dashboardHTML, "translateRawResult(record.result,record.failed,translate)") {
 		t.Fatal("full dashboardHTML missing export translateRawResult coverage")
 	}
 
@@ -2132,7 +2152,7 @@ func TestDashboardLocalizesUntitledModelInAllLocales(t *testing.T) {
 			t.Fatalf("locale %s has invalid model.untitled: %v", code, err)
 		}
 	}
-	if !strings.Contains(dashboardHTML, "function modelName(value){return value&&String(value).trim()?String(value):t('model.untitled');}") {
+	if !dashboardHas(dashboardHTML, "function modelName(value,translate){return value===UNTITLED_MODEL||!(value&&String(value).trim())?(translate||t)('model.untitled'):String(value);}") {
 		t.Fatal("dashboard does not localize backend-neutral unnamed models")
 	}
 }
@@ -2295,11 +2315,11 @@ func TestDashboardAccountingContractsAndNodeExecution(t *testing.T) {
 	ratesSlice := extract("function cleanRate(value){", "// The status line carries live statistics")
 	cacheSlice := extract("function cacheCounter(point,key)", "function renderRequestHeaders()")
 	bucketSlice := extract("function bucketInfo(value,granularity)", "function continuousBuckets(")
-	editSlice := extract("function collectEditEntry(name){", "function clonePricesMap()")
+	editSlice := extract("function collectEditEntry(name){", "// handlePriceConflict")
 
 	script := `
 var formatterLocale='en-US',displayCurrency='USD',exchangeRate=null,prices=Object.create(null),currentCosts=null,hiddenModels=new Set(),selectedModel='';
-var requestSortKey='time',requestSortDirection='desc',priceEditCurrent='gpt-5';
+var requestSortKey='time',requestSortDirection='desc',priceEditCurrent='gpt-5',priceEditBaseline=null,priceEditAdvancedJSON='';
 function modelName(v){return v&&String(v).trim()?String(v):'untitled';}
 function t(k,vals){
   if(k==='locale.listSeparator')return ', ';
@@ -2322,7 +2342,7 @@ function md(d){return (d.getMonth()+1)+'/'+d.getDate();}
 function hm(d){return pad2(d.getHours())+':'+pad2(d.getMinutes());}
 function dateKey(d){return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate());}
 var document={getElementById:function(id){
-  var map={priceEditInput:{value:'2.5'},priceEditOutput:{value:'10'},priceEditCacheRead:{value:'0.25'},priceEditCacheWrite:{value:'3.125'},priceEditTiersEnabled:{checked:true}};
+  var map={priceEditInput:{value:'2.5'},priceEditOutput:{value:'10'},priceEditCacheRead:{value:'0.25'},priceEditCacheWrite:{value:'3.125'},priceEditTiersEnabled:{checked:true},priceEditAdvanced:{get value(){return priceEditAdvancedJSON;}}};
   return map[id]||{value:'',checked:false};
 },querySelectorAll:function(){return [{querySelector:function(cls){
   var m={'.tier-threshold':{value:'200000'},'.tier-input':{value:'5'},'.tier-output':{value:'20'},'.tier-cache-read':{value:'0.5'},'.tier-cache-creation':{value:'6.25'}};
@@ -2342,6 +2362,8 @@ applyPrices({
     source: 'models.dev'
   }
 });
+// The dialog fills the advanced editor with the schedules and the extended rates of the price being edited.
+priceEditAdvancedJSON=JSON.stringify(copyExtendedRates({service_tiers:cloneTierScheduleMap(priceFor('gpt-5').service_tiers),speed_tiers:cloneTierScheduleMap(priceFor('gpt-5').speed_tiers)},priceFor('gpt-5')));
 var saved = collectEditEntry('gpt-5');
 assert(saved.input === 2.5, 'edited input rate updated');
 assert(saved.cache_creation_1h === 2.0, 'top-level cache_creation_1h preserved');
@@ -2349,6 +2371,18 @@ assert(saved.input_audio === 15 && saved.output_audio === 40 && saved.reasoning 
 assert(saved.speed_tiers.fast && saved.speed_tiers.fast.reasoning === 36, 'speed_tiers preserved cleanly');
 assert(saved.service_tiers.priority && saved.service_tiers.priority.cache_creation_1h === 4, 'service_tiers preserved cleanly');
 assert(saved.context_tiers[0].reasoning === 22, 'context tier extended rate preserved');
+// A blank advanced JSON is {}: it clears the extended rates and the schedules this editor owns and leaves every other rate of the form alone.
+priceEditAdvancedJSON='';
+var cleared = collectEditEntry('gpt-5');
+assert(cleared.input === 2.5 && cleared.cache_creation_1h === undefined && cleared.input_audio === undefined, 'blank advanced JSON clears the extended rates of its editor');
+assert(cleared.service_tiers.fast === undefined && Object.keys(cleared.speed_tiers).length === 0, 'blank advanced JSON clears the schedules of its editor');
+assert(cleared.context_tiers.length === 1 && cleared.context_tiers[0].reasoning === 22, 'blank advanced JSON leaves the context tiers of the form alone');
+// A missing editor (no dialog open) leaves the entry as collected.
+priceEditAdvancedJSON=undefined;
+var mapless=document.getElementById;document.getElementById=function(id){return id==='priceEditAdvanced'?null:mapless(id);};
+var untouched = collectEditEntry('gpt-5');
+assert(untouched.cache_creation_1h === 2.0 && untouched.input_audio === 15, 'a missing advanced editor keeps the entry');
+document.getElementById=mapless;
 assert(cloneTierScheduleMap(JSON.parse('{"__proto__":{"input":99},"fast":{"input":3}}')).__proto__ === Object.prototype, '__proto__ stripped in cloneTierScheduleMap');
 
 // 2. Per-group backend cost & partial coverage & tier formatting.
@@ -2382,4 +2416,18 @@ assert(b1.key !== b2.key, 'hour bucket keys remain distinct across DST fall-back
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("accounting node execution check failed: %v\n%s", err, out)
 	}
+}
+
+// dashboardHas reports whether the dashboard script contains snippet. Whitespace
+// in the script is ignored, so a statement counts whether it is written on one
+// line or several; every other character has to match.
+func dashboardHas(script, snippet string) bool {
+	var pattern strings.Builder
+	for index, char := range snippet {
+		if index > 0 {
+			pattern.WriteString(`\s*`)
+		}
+		pattern.WriteString(regexp.QuoteMeta(string(char)))
+	}
+	return regexp.MustCompile(pattern.String()).MatchString(script)
 }

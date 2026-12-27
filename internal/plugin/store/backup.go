@@ -25,14 +25,19 @@ type backupResult struct {
 }
 
 type restoreCommand struct {
-	backup []byte
-	resp   chan restoreResult
+	backup        []byte
+	expectedEpoch string
+	resp          chan restoreResult
 }
 type restoreResult struct {
 	db          *bolt.DB
 	generation  uint64
 	generations map[uint64]apikey.APIKeyCryptoGeneration
-	err         error
+	// epoch is the instance identifier in effect once the command finished:
+	// a new one after a successful restore, the unchanged one after a failure
+	// that fell back to the still-valid original database.
+	epoch string
+	err   error
 }
 
 // limitedBuffer rejects WriteTo output once it exceeds MaxDatabaseBackupBytes.
@@ -62,7 +67,10 @@ func (s *Store) Backup() ([]byte, error) {
 // RestoreBackup replaces the live database with a previously exported backup while
 // keeping the store actor and handover lease alive. stateMu serializes handle
 // replacement; pinned readers finish before the replaced database can close.
-func (s *Store) RestoreBackup(backup []byte) error {
+// expectedEpoch must be the epoch the caller read before choosing to restore:
+// it retires restores confirmed on a page that predates another restore,
+// reset, or reopen. A successful restore installs a new epoch.
+func (s *Store) RestoreBackup(backup []byte, expectedEpoch string) error {
 	if len(backup) == 0 {
 		return errs.WithStatus(400, "backup body must not be empty")
 	}
@@ -77,7 +85,7 @@ func (s *Store) RestoreBackup(backup []byte) error {
 	}
 
 	resp := make(chan restoreResult, 1)
-	cmd := restoreCommand{backup: append([]byte(nil), backup...), resp: resp}
+	cmd := restoreCommand{backup: append([]byte(nil), backup...), expectedEpoch: expectedEpoch, resp: resp}
 	select {
 	case <-s.done:
 		return s.terminalFailure()
@@ -87,12 +95,17 @@ func (s *Store) RestoreBackup(backup []byte) error {
 	if err != nil {
 		return err
 	}
-	if result.db != nil {
+	// Only a restore that replaced the database, or that failed late and fell
+	// back to a reopened handle, changed what the store holds. A restore that
+	// was refused before anything was touched leaves the handle, the instance,
+	// and the cached costs of the unchanged database alone.
+	if result.db != nil && (result.err == nil || result.db != s.db) {
 		s.db = result.db
 		s.cryptoMu.Lock()
 		s.activeGeneration = result.generation
 		s.generations = cloneAPIKeyGenerations(result.generations)
 		s.cryptoMu.Unlock()
+		s.setEpoch(result.epoch)
 		s.costMu.Lock()
 		s.costCache = make(map[costCacheKey]CostResponse)
 		s.costOrder = nil
@@ -239,7 +252,9 @@ func validateDatabaseFile(path string, allowOlderSchema bool) error {
 			if err := json.Unmarshal(raw, &stored); err != nil {
 				return fmt.Errorf("decode model prices: %w", err)
 			}
-			if _, err := NormalizeModelPrices(stored); err != nil {
+			// A legacy over-limit book must remain restorable; entry validity is
+			// still enforced entry by entry.
+			if _, err := normalizeModelPricesUnbounded(stored); err != nil {
 				return fmt.Errorf("validate model prices: %w", err)
 			}
 		}
@@ -371,7 +386,12 @@ func syncDir(path string) error {
 	return dir.Sync()
 }
 
-func (a *storeActor) restoreBackup(backup []byte) (*bolt.DB, error) {
+func (a *storeActor) restoreBackup(backup []byte, expectedEpoch string) (*bolt.DB, error) {
+	// Verified on the actor goroutine, serialized with every other write,
+	// before anything is flushed, staged, or swapped.
+	if err := a.checkStoreEpoch(expectedEpoch); err != nil {
+		return a.db, err
+	}
 	if len(backup) == 0 {
 		return a.db, errs.WithStatus(400, "backup body must not be empty")
 	}
@@ -468,6 +488,10 @@ func (a *storeActor) restoreBackup(backup []byte) (*bolt.DB, error) {
 	}
 
 	a.costGeneration++
+	// The restored file is a different database instance even when it holds
+	// the same revision numbers: pages and in-flight writes prepared against
+	// the previous instance must not be able to write into it.
+	a.rotateStoreEpoch()
 	_ = os.Remove(rollbackPath)
 	return db, nil
 }

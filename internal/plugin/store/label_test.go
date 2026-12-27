@@ -20,7 +20,7 @@ func TestAPIKeyLabelCallsReturnAfterStoreClose(t *testing.T) {
 		_, err := store.APIKeyLabels()
 		done <- err
 	}()
-	go func() { done <- store.SetAPIKeyLabel(strings.Repeat("0", 32), "") }()
+	go func() { done <- store.SetAPIKeyLabel(strings.Repeat("0", 32), "", store.StoreEpoch()) }()
 	for range 2 {
 		select {
 		case err := <-done:

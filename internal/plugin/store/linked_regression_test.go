@@ -279,7 +279,7 @@ func TestCostSnapshotSurvivesConcurrentRestore(t *testing.T) {
 		t.Fatal("cost snapshot was not acquired")
 	}
 	restored := make(chan error, 1)
-	go func() { restored <- s.RestoreBackup(backup) }()
+	go func() { restored <- s.RestoreBackup(backup, s.StoreEpoch()) }()
 	once.Do(func() { close(release) })
 	select {
 	case r := <-queried:
