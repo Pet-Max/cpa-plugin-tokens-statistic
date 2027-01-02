@@ -90,7 +90,25 @@ const calls = Array.from({ length: 24 }, (_, i) => {
     ttft_ns: ttft, generation_ns: generation, latency_ns: failed ? 780_000_000 : ttft + generation, tps: generation ? output * 1e9 / generation : 0 };
 });
 const bucket = (time, width, partial, usage) => ({ bucket_start: iso(time), bucket_end: iso(time + width), partial, ...usage });
+const minute = 60_000;
+const currentMinute = Math.floor(end / minute) * minute;
+const throughputMinutes = Array.from({ length: 60 }, (_, i) => {
+  const start = currentMinute - (59 - i) * minute;
+  const requests = i === 38 ? 11 : i === 24 ? 9 : i % 11 === 4 ? 0 : 2 + ((i * 3 + 1) % 6);
+  const failed_requests = i === 48 ? 1 : 0;
+  const total_tokens = requests ? requests * (4800 + ((i * 7) % 5) * 650) : 0;
+  return { bucket_start: iso(start), ...(i === 59 ? { partial: true } : {}), requests, failed_requests, total_tokens };
+});
+const throughputTotals = totals(throughputMinutes);
 const health = { schema_version: 1, generated_at: iso(end), warn_percent: 95, crit_percent: 80, calls,
+  throughput: {
+    window_1m: { window_seconds: 60, rpm: 4, tpm: 23840, requests: 4, failed_requests: 0, input_tokens: 12960, output_tokens: 2640, cache_read_tokens: 8240, total_tokens: 23840, cache_rate_numerator: 8240, cache_rate_denominator: 21200 },
+    window_5m: { window_seconds: 300, rpm: 3.4, tpm: 19680, requests: 17, failed_requests: 1, input_tokens: 53800, output_tokens: 10900, cache_read_tokens: 33700, total_tokens: 98400, cache_rate_numerator: 33700, cache_rate_denominator: 87500 },
+    avg_1h_rpm: +(throughputTotals.requests / 60).toFixed(2),
+    avg_1h_tpm: Math.round(throughputTotals.total_tokens / 60),
+    peak_24h: { rpm: 15, rpm_time: iso(end - 3 * hour - 12 * minute), tpm: 82400, tpm_time: iso(end - 2 * hour - 28 * minute) },
+    minutes_60: throughputMinutes,
+  },
   day: Array.from({ length: 24 }, (_, i) => {
     const time = firstHour + (i - 3) * hour;
     return bucket(time, hour, i === 23, totals(modelSeries.filter((point) => point.hour === iso(time))));
@@ -143,6 +161,7 @@ try {
           document.getElementById('failedCalls').textContent === String(failed_requests) &&
           document.querySelector('.analysis-section h2').textContent === title &&
           document.querySelectorAll('#analysisPlot rect, #analysisPlot path').length > 4 &&
+          document.querySelectorAll('#rpmSpark .spark-bar').length === 60 &&
           document.querySelector('#healthRows').children.length >= 3 &&
           document.querySelectorAll('#requestRows tr').length === 11 && document.querySelectorAll('#groups tr').length === 6,
         { requests, failed_requests, title: localeCatalog['analysis.title'] });
@@ -169,7 +188,7 @@ try {
         });
         assert(particleCount > 0, 'Health animation is missing');
         shot('health', await healthPanel.screenshot({ ...options, animations: 'allow' }));
-        for (const [name, selector] of Object.entries({ analysis: '.analysis-section',
+        for (const [name, selector] of Object.entries({ throughput: '#throughputPanel', analysis: '.analysis-section',
           requests: '.request-panel', dimensions: '.dimension-panel' })) {
           shot(name, await page.locator(selector).screenshot(options));
         }

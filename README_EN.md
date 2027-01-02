@@ -23,10 +23,10 @@
   </a>
 </p>
 
-Tokens Statistic is a usage analytics plugin for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI). Once installed, it adds a **Tokens Statistic** page to the Management Center featuring metric cards, service health, trend charts, and multi-dimensional tables. Track total calls, success and cache hit rates, token breakdowns, TTFT, and total latency over any time range, with filtering and grouping across multiple API keys. It also includes model pricing and cost estimation, CSV/PNG exports, `.db` backup and restore, and 7 built-in languages. All data stays in a local database and is never uploaded to third parties.
+Tokens Statistic is a usage analytics plugin for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI). Once installed, it adds a **Tokens Statistic** page to the Management Center featuring metric cards, real-time throughput gauges, service health, trend charts, and multi-dimensional tables. Track live RPM and TPM alongside total calls, success and cache rates, token breakdowns, TTFT, and total latency over any time range, with filtering and grouping across multiple API keys. It also includes model pricing and cost estimation, CSV/PNG exports, `.db` backup and restore, and 7 built-in languages. All data stays in a local database and is never uploaded to third parties.
 
 <p align="center"><img src="images/desktop/en/dashboard-cards.png" width="720" alt="Metric cards"></p>
-<p align="center">📸 <a href="preview.md#english">Full preview</a> · Metric cards · Service health · Tokens analysis · Request details · Model details · Model pricing & sync</p>
+<p align="center">📸 <a href="preview.md#english">Full preview</a> · Metric cards · Real-time throughput · Service health · Tokens analysis · Request details · Model details · Model pricing & sync</p>
 
 ## Deployment
 
@@ -49,7 +49,7 @@ plugins:
       # health_warn: 95                # Degraded health threshold (0–100, default 95)
       # health_crit: 80                # Error health threshold (0–100, default 80)
       # flush: ""                      # Batch flush interval (1s–1h; empty commits each record immediately)
-      # secret: "replace-with-32+-random-bytes" # API key encryption secret (>=32 random bytes for public deployments; "" disables tracking; default 123456)
+      # secret: "replace-with-a-32-plus-byte-random-secret" # API key encryption secret (>=32 UTF-8 bytes; shorter custom values fail startup; "" disables tracking; default 123456)
 ```
 
 4. Configuration reference:
@@ -61,7 +61,7 @@ plugins:
 | `health_warn` | `95` | Degraded threshold for Service Health; status turns yellow when the success rate drops below this value. Range `0`–`100`, must be greater than `health_crit`. |
 | `health_crit` | `80` | Error threshold for Service Health; status turns red when the success rate drops below this value. Range `0`–`100`, must be less than `health_warn`. |
 | `flush` | empty | Leave empty to commit each record immediately. Set `1s`–`1h` to batch writes at that interval (flushing early once 100 records accumulate); `5s` is recommended for high concurrency or slower disks. |
-| `secret` | `123456` | Secret used to encrypt and index API keys. The default `123456` is for local testing only; use at least 32 random bytes for public deployments. Omitting this field or leaving it blank in the UI falls back to the default; only an explicit `""` in `config.yaml` disables tracking. Rotating the secret preserves history, but previously encrypted keys can no longer be decrypted. |
+| `secret` | `123456` | Secret used to encrypt and index API keys. The default `123456` is for local testing only. Use at least 32 random bytes for public deployments, as custom non-empty values under 32 bytes reject startup. Omitting this field or leaving it blank in the UI falls back to the default, and only an explicit `""` in `config.yaml` disables tracking. Rotating the secret preserves history, but previously encrypted keys can no longer be decrypted. |
 
 ## Privacy and Security
 
