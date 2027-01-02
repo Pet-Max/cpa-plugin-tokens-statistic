@@ -581,6 +581,7 @@ func (a *storeActor) record(usage Usage) error {
 		a.nextRequestSeq = 1
 	}
 	a.pendingRequests = append(a.pendingRequests, requestDetailForUsage(usage, a.nextRequestSeq))
+	a.appendThroughputSample(usage)
 	if ref := apikey.Ref(aggregateDimensions.APIKeyGeneration, aggregateDimensions.APIKeyHash); ciphertext != "" && ref != "" {
 		a.apiKeyCiphertexts[ref] = ciphertext
 	}

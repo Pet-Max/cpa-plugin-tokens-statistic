@@ -157,7 +157,7 @@ func (r *pluginRuntime) registerManagement(raw []byte) (managementRegistrationRe
 			{
 				Method:      http.MethodGet,
 				Path:        "/plugins/" + pluginID + "/stats/health",
-				Description: "Read fixed rolling success-rate health windows for the dashboard health panel.",
+				Description: "Read fixed rolling success-rate health windows and real-time throughput metrics for the dashboard.",
 			},
 			{
 				Method:      http.MethodGet,
@@ -554,10 +554,11 @@ func (r *pluginRuntime) statsTrendResponse(request pluginapi.ManagementRequest) 
 	return r.stampStoreEpoch(jsonResponse(http.StatusOK, stats)), nil
 }
 
-// healthStatsResponse serves the dashboard health panel. Unlike every other
-// stats surface it takes no time-range parameters: the panel is defined by
-// fixed rolling windows anchored at the current moment. Object dimensions
-// (source, scope_model, API key refs), scope, and tz_name / tz timezone alignment apply.
+// healthStatsResponse serves the dashboard health and real-time throughput
+// panels. Unlike every other stats surface it takes no time-range parameters:
+// both panels are defined by fixed rolling windows anchored at the current
+// moment. Object dimensions (source, scope_model, API key refs), scope, and
+// tz_name / tz timezone alignment apply.
 func (r *pluginRuntime) healthStatsResponse(request pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

@@ -864,7 +864,7 @@ try {
     if (await page.evaluate(() => document.activeElement?.id === 'healthInfoTip')) break;
   }
   await page.waitForSelector('.info-tip-bubble', { state: 'visible' });
-  await page.evaluate(() => window.scrollTo(0, 900));
+  await page.evaluate(() => window.scrollTo(0, 1200));
   await page.waitForFunction(() => document.querySelectorAll('.info-tip-bubble').length === 0, undefined, { timeout: 2000 });
   await page.evaluate(() => window.scrollTo(0, 0));
 
@@ -1061,8 +1061,8 @@ try {
   await page.locator('#analysisHitLayer .bar-hit').first().focus();
   await page.waitForFunction(() => document.getElementById('tooltip').classList.contains('visible'));
 
-  // Verify dashboard info-tips (health, analysis, zoom, request table, dimension table, date range) stay visible and clamped on 390px viewports.
-  for (const id of ['healthInfoTip', 'analysisInfoTip', 'analysisZoomTip', 'requestTableInfoTip', 'dimensionTableInfoTip']) {
+  // Verify dashboard info-tips (throughput, health, analysis, zoom, request table, dimension table, date range) stay visible and clamped on 390px viewports.
+  for (const id of ['throughputInfoTip', 'healthInfoTip', 'analysisInfoTip', 'analysisZoomTip', 'requestTableInfoTip', 'dimensionTableInfoTip']) {
     await page.locator('#' + id).scrollIntoViewIfNeeded();
     await page.locator('#' + id).click();
     await page.waitForSelector('.info-tip-bubble', { state: 'visible' });

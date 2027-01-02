@@ -1094,6 +1094,24 @@ func TestManagementHealthEndpointIgnoresTimeRangeAndAppliesObjectFilters(t *test
 		Days []struct {
 			Requests uint64 `json:"requests"`
 		} `json:"days"`
+		Throughput *struct {
+			Window1m struct {
+				Requests       uint64 `json:"requests"`
+				FailedRequests uint64 `json:"failed_requests"`
+				TotalTokens    uint64 `json:"total_tokens"`
+			} `json:"window_1m"`
+			Window5m struct {
+				Requests uint64 `json:"requests"`
+			} `json:"window_5m"`
+			Peak24h struct {
+				RPM uint64 `json:"rpm"`
+				TPM uint64 `json:"tpm"`
+			} `json:"peak_24h"`
+			Minutes60 []struct {
+				Requests    uint64 `json:"requests"`
+				TotalTokens uint64 `json:"total_tokens"`
+			} `json:"minutes_60"`
+		} `json:"throughput"`
 	}
 
 	// Garbage time parameters must be ignored: the health panel has no time filter.
@@ -1122,6 +1140,15 @@ func TestManagementHealthEndpointIgnoresTimeRangeAndAppliesObjectFilters(t *test
 	}
 	if payload.Day[0].BucketStart == "" {
 		t.Fatal("missing bucket_start")
+	}
+	if payload.Throughput == nil || len(payload.Throughput.Minutes60) != 60 {
+		t.Fatalf("health throughput shape: %+v", payload.Throughput)
+	}
+	if payload.Throughput.Window1m.Requests != 2 || payload.Throughput.Window1m.FailedRequests != 1 || payload.Throughput.Window1m.TotalTokens != 9 || payload.Throughput.Window5m.Requests != 2 {
+		t.Fatalf("health throughput rolling windows: %+v", payload.Throughput)
+	}
+	if payload.Throughput.Peak24h.RPM != 2 || payload.Throughput.Peak24h.TPM != 9 {
+		t.Fatalf("health throughput peak_24h: %+v", payload.Throughput.Peak24h)
 	}
 
 	// An out-of-range or malformed tz must be rejected; a valid one is accepted.
@@ -1155,6 +1182,9 @@ func TestManagementHealthEndpointIgnoresTimeRangeAndAppliesObjectFilters(t *test
 	}
 	if payload.Day[23].Requests != 0 {
 		t.Fatalf("scope_model filter leaked usage: %+v", payload.Day[23])
+	}
+	if payload.Throughput == nil || len(payload.Throughput.Minutes60) != 60 || payload.Throughput.Window1m.Requests != 0 || payload.Throughput.Peak24h.RPM != 0 {
+		t.Fatalf("scope_model filter leaked throughput: %+v", payload.Throughput)
 	}
 }
 

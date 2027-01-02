@@ -14,6 +14,7 @@ dist/
 /abi-smoke.exe
 /a.out
 /cpa-plugin-tokens-statistic
+/tokens-statistic
 /*.zip
 /checksums.txt
 
@@ -23,6 +24,7 @@ dist/
 *.db.tmp
 *.db.bak
 *.db.rollback
+*.db.corrupt
 *.db.handover
 *.db.handover.tmp.*
 *.db-wal
@@ -32,6 +34,7 @@ dist/
 *.bolt.handover
 *.bolt.handover.tmp.*
 *.bolt.rollback
+*.bolt.corrupt
 /data/
 
 # Go tooling
@@ -44,6 +47,8 @@ __debug_bin*
 go.work
 go.work.sum
 vendor/
+.zig-cache/
+zig-cache/
 
 # Node dependencies
 node_modules/
@@ -63,6 +68,7 @@ pnpm-debug.log*
 .ai/
 .claude/
 .codex/
+.codexhost/
 .cursor/
 .gemini/
 .zcode/
@@ -104,7 +110,9 @@ config.local.yml
 # OS junk
 .DS_Store
 Thumbs.db
+thumbs.db
 Desktop.ini
+desktop.ini
 ._*
 
 # Local maintenance documents (including root-level copies)
@@ -112,6 +120,7 @@ Desktop.ini
 /DESIGN.md
 /SPEC.md
 /CHANGELOG.md
+/docs/AGENTS.md
 /docs/DESIGN.md
 /docs/SPEC.md
 /docs/CHANGELOG.md

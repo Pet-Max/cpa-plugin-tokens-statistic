@@ -134,6 +134,12 @@ type storeActor struct {
 	apiKeyLabels         map[string]string
 	activeGeneration     uint64
 	generations          map[uint64]apikey.APIKeyCryptoGeneration
+	// recentThroughput holds compact request projections covering
+	// [recentThroughputSince, +inf) so 1m/5m rolling windows can be queried in
+	// memory; recentThroughputPrunedAt throttles pruning cadence to O(1) amortized.
+	recentThroughput         []throughputSample
+	recentThroughputSince    time.Time
+	recentThroughputPrunedAt time.Time
 }
 
 func Open(config config.Config) (*Store, error) {
@@ -280,20 +286,23 @@ func (s *Store) Close() error {
 }
 
 type loadedActorState struct {
-	data                 map[aggregateKey]Counters
-	since                time.Time
-	lastUsed             time.Time
-	nextRequestSeq       uint64
-	modelPrices          map[string]ModelPrice
-	priceRevision        uint64
-	priceSyncSettings    PriceSyncSettings
-	lastPriceSync        *PriceSyncMetadata
-	priceSavedAt         *time.Time
-	dashboardPreferences DashboardPreferences
-	apiKeyCiphertexts    map[string]string
-	apiKeyLabels         map[string]string
-	generations          map[uint64]apikey.APIKeyCryptoGeneration
-	activeGeneration     uint64
+	data                     map[aggregateKey]Counters
+	since                    time.Time
+	lastUsed                 time.Time
+	nextRequestSeq           uint64
+	modelPrices              map[string]ModelPrice
+	priceRevision            uint64
+	priceSyncSettings        PriceSyncSettings
+	lastPriceSync            *PriceSyncMetadata
+	priceSavedAt             *time.Time
+	dashboardPreferences     DashboardPreferences
+	apiKeyCiphertexts        map[string]string
+	apiKeyLabels             map[string]string
+	generations              map[uint64]apikey.APIKeyCryptoGeneration
+	activeGeneration         uint64
+	recentThroughput         []throughputSample
+	recentThroughputSince    time.Time
+	recentThroughputPrunedAt time.Time
 }
 
 func (a *storeActor) initialize() error {
@@ -422,6 +431,9 @@ func (a *storeActor) applyLoadedState(state loadedActorState) {
 	a.apiKeyLabels = state.apiKeyLabels
 	a.generations = state.generations
 	a.activeGeneration = state.activeGeneration
+	a.recentThroughput = state.recentThroughput
+	a.recentThroughputSince = state.recentThroughputSince
+	a.recentThroughputPrunedAt = state.recentThroughputPrunedAt
 	// A reloaded book is a different book even when its revision number
 	// happens to match the previous one.
 	a.entryVersionsCache = nil
@@ -433,9 +445,11 @@ func (a *storeActor) applyLoadedState(state loadedActorState) {
 // When allowedGenerations is non-nil (during initialize), persisted records are
 // validated against that pre-activation generation map instead of the newly
 // persisted map. Requests are decoded into requestAPIKeyFields to validate JSON
-// syntax and API key metadata without unmarshaling full payloads on startup;
-// full details are also decoded when a legacy mixed bucket needs its display
-// projection reconstructed, during backup restore, and when reading request pages.
+// syntax and API key metadata without unmarshaling full payloads across the full
+// retention window on startup; full details are decoded for the trailing 6-minute
+// tail to warm the real-time throughput window, when a legacy mixed bucket needs
+// its display projection reconstructed, during backup restore, and when reading
+// request pages.
 //
 // When an API key label has no remaining data in hours or requests, it is
 // pruned from meta only if its reference appears in prunedRefs (a writable
@@ -597,6 +611,9 @@ func loadActorStateFromTx(tx *bolt.Tx, crypto apikey.CryptoContext, allowedGener
 	if err := backfillDisplayTokens(tx, state.data); err != nil {
 		return loadedActorState{}, fmt.Errorf("restore display token totals: %w", err)
 	}
+	throughputNow := time.Now().UTC()
+	state.recentThroughput, state.recentThroughputSince = loadRecentThroughputFromBucket(requests, throughputNow)
+	state.recentThroughputPrunedAt = throughputNow
 	for ref := range state.apiKeyLabels {
 		if _, retained := retainedHashes[ref]; retained {
 			continue
@@ -739,6 +756,9 @@ func (a *storeActor) reset() error {
 	a.apiKeyLabels = make(map[string]string)
 	a.generations = generations
 	a.activeGeneration = generation
+	a.recentThroughput = nil
+	a.recentThroughputSince = now.Add(-throughputMemoryRetention)
+	a.recentThroughputPrunedAt = now
 	a.costGeneration++
 	return nil
 }

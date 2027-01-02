@@ -74,18 +74,20 @@ type HealthCall struct {
 
 // HealthResponse carries the rolling windows of the health panel: Day
 // (24h × 1h) and Days (24d × 1day), both anchored at the current bucket and
-// ordered oldest → newest, plus Calls, the live tail of individual requests
-// backing the live-tail ("recent") row.
+// ordered oldest → newest, Calls (the live tail of individual requests backing
+// the "recent" row), and Throughput (real-time RPM/TPM gauges, 24h peaks, and
+// 60-minute sparklines).
 type HealthResponse struct {
-	SchemaVersion uint32        `json:"schema_version"`
-	GeneratedAt   string        `json:"generated_at"`
-	Scope         string        `json:"scope,omitempty"`
-	TZName        string        `json:"tz_name,omitempty"`
-	WarnPercent   int           `json:"warn_percent"`
-	CritPercent   int           `json:"crit_percent"`
-	Day           []HealthPoint `json:"day"`
-	Days          []HealthPoint `json:"days"`
-	Calls         []HealthCall  `json:"calls"`
+	SchemaVersion uint32              `json:"schema_version"`
+	GeneratedAt   string              `json:"generated_at"`
+	Scope         string              `json:"scope,omitempty"`
+	TZName        string              `json:"tz_name,omitempty"`
+	WarnPercent   int                 `json:"warn_percent"`
+	CritPercent   int                 `json:"crit_percent"`
+	Day           []HealthPoint       `json:"day"`
+	Days          []HealthPoint       `json:"days"`
+	Calls         []HealthCall        `json:"calls"`
+	Throughput    *ThroughputResponse `json:"throughput,omitempty"`
 }
 
 const healthCallWindow = time.Hour
@@ -94,6 +96,9 @@ func (a *storeActor) queryHealthWithOptions(filter Filter, now time.Time, opts Q
 	scope := opts.normalizedScope()
 	resp := buildHealthWindowsWithOptions(a.data, filter, now, opts)
 	resp.Calls = a.lastCallsWithScope(filter, 24, now, scope)
+	if resp.Throughput != nil {
+		resp.Throughput.Window1m, resp.Throughput.Window5m = a.computeRollingThroughputWindows(filter, now, scope)
+	}
 	return resp, nil
 }
 
@@ -221,6 +226,7 @@ func buildHealthWindowsWithOptions(data map[aggregateKey]Counters, filter Filter
 	}
 
 	windows := []healthWindow{makeHourWindow(), makeDayWindow()}
+	throughputAcc := newThroughputMinuteAccumulator(now)
 	findBucket := func(w healthWindow, minute int64) int {
 		if len(w.starts) == 0 || minute < w.starts[0] || minute >= w.ends[len(w.ends)-1] {
 			return -1
@@ -249,6 +255,7 @@ func buildHealthWindowsWithOptions(data map[aggregateKey]Counters, filter Filter
 			continue
 		}
 		minute := key.Hour
+		throughputAcc.add(minute, counters)
 		numerator, denominator, hasRate := aggregateCacheRateParts(dimensions, counters)
 		for wi := range windows {
 			index := findBucket(windows[wi], minute)
@@ -273,6 +280,7 @@ func buildHealthWindowsWithOptions(data map[aggregateKey]Counters, filter Filter
 		TZName:        tzLabel,
 		Day:           windows[0].points,
 		Days:          windows[1].points,
+		Throughput:    throughputAcc.finalize(),
 	}
 }
 

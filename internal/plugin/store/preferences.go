@@ -88,7 +88,7 @@ type DashboardPreferences struct {
 }
 
 // dashboardSectionKeys must stay aligned with validHiddenSections in dashboard.html.
-var dashboardSectionKeys = []string{"metrics", "health", "analysis", "requests", "dimensions"}
+var dashboardSectionKeys = []string{"metrics", "throughput", "health", "analysis", "requests", "dimensions"}
 
 var requestColumnKeys = []string{
 	"time", "model", "alias", "response_model", "source", "api_key", "service_tier", "result", "ttft_ns", "latency_ns", "tps",

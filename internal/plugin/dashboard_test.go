@@ -1645,6 +1645,7 @@ func TestDashboardInfoTipArchitectureContract(t *testing.T) {
 		`document.addEventListener('cancel',`,
 		`event.pointerType==='touch'`,
 		`(activeInfoTipReason==='focus'||activeInfoTipReason==='pinned')&&activeInfoTipTrigger`,
+		`id="throughputInfoTip" data-info-tip-key="throughput.subtitle" data-info-tip-label-key="throughput.title"`,
 		`id="healthInfoTip" data-info-tip-key="health.subtitle" data-info-tip-label-key="health.title"`,
 		`id="analysisInfoTip" data-info-tip-key="analysis.subtitle" data-info-tip-label-key="analysis.title"`,
 		`id="analysisZoomTip"`,
@@ -1740,6 +1741,7 @@ func TestDashboardInfoTipArchitectureContract(t *testing.T) {
 			t.Fatalf("locale %s decode: %v", code, err)
 		}
 		for _, key := range []string{
+			"throughput.subtitle",
 			"health.subtitle",
 			"analysis.subtitle",
 			"trend.zoomTip",
